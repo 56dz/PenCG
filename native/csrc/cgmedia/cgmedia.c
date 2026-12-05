@@ -179,22 +179,25 @@ static int sess_kill(int id) {
     return 1;
 }
 
-/* 找出所有「视频会话」的 id 并逐个收掉，返回收掉的个数。
- * 判据用 cfg.video_pt != 0：那正是建 vbox 的前提（cm_media.c:212 附近），
- * 纯音频会话不占 plane，没有互斥的必要。 */
-static int sess_kill_all_video(void) {
+/* 收掉会话表里匹配条件的会话（video_only=1 只收视频会话，0 收全部），返回收掉个数。
+ * 注意：内部会 pthread_join，绝不能在持有 g_mu 时调用。 */
+static int sess_kill_all(int video_only) {
     int ids[16];
     int n = 0, i, killed = 0;
     pthread_mutex_lock(&g_mu);
     {
         cm_sess *s;
         for (s = g_sessions; s && n < (int)(sizeof(ids) / sizeof(ids[0])); s = s->next) {
-            if (s->cfg.video_pt) ids[n++] = s->id;
+            if (!video_only || s->cfg.video_pt) ids[n++] = s->id;
         }
     }
     pthread_mutex_unlock(&g_mu);
     for (i = 0; i < n; i++) killed += sess_kill(ids[i]);
     return killed;
+}
+
+static int sess_kill_all_video(void) {
+    return sess_kill_all(1);
 }
 
 static void sess_free(cm_sess *s) {
@@ -298,6 +301,7 @@ static JSValue js_start(JSContext *ctx, JSValueConst this_val, int argc, JSValue
         return JS_NewString(ctx, "{\"error\":\"bad cfgJson\"}");
     }
     JS_FreeCString(ctx, json);
+    if (!s->cfg.tx_ssrc) s->cfg.tx_ssrc = 0x50454E43u; /* 'PENC' */
 
     cm_log_set_level(s->cfg.log_level);
     /* policy 一定要打进这一行：它是「同一份码流两种消费方式」的唯一开关，
@@ -398,6 +402,16 @@ static JSValue js_stop(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     return JS_NewString(ctx, "{\"ok\":true}");
 }
 
+static JSValue js_stop_all(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    int killed;
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    killed = sess_kill_all(0);
+    if (killed > 0) CM_LOGI("stopAll: stopped %d session(s)", killed);
+    return JS_NewString(ctx, "{\"ok\":true}");
+}
+
 static JSValue js_version(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     (void)argc;
@@ -413,12 +427,14 @@ static int cgmedia_module_init(JSContext *ctx, JSModuleDef *m) {
     JS_SetPropertyStr(ctx, def, "poll", JS_NewCFunction(ctx, js_poll, "poll", 1));
     JS_SetPropertyStr(ctx, def, "cmd", JS_NewCFunction(ctx, js_cmd, "cmd", 2));
     JS_SetPropertyStr(ctx, def, "stop", JS_NewCFunction(ctx, js_stop, "stop", 1));
+    JS_SetPropertyStr(ctx, def, "stopAll", JS_NewCFunction(ctx, js_stop_all, "stopAll", 0));
     JS_SetPropertyStr(ctx, def, "version", JS_NewCFunction(ctx, js_version, "version", 0));
     JS_SetModuleExport(ctx, m, "default", def);
     JS_SetModuleExport(ctx, m, "start", JS_NewCFunction(ctx, js_start, "start", 1));
     JS_SetModuleExport(ctx, m, "poll", JS_NewCFunction(ctx, js_poll, "poll", 1));
     JS_SetModuleExport(ctx, m, "cmd", JS_NewCFunction(ctx, js_cmd, "cmd", 2));
     JS_SetModuleExport(ctx, m, "stop", JS_NewCFunction(ctx, js_stop, "stop", 1));
+    JS_SetModuleExport(ctx, m, "stopAll", JS_NewCFunction(ctx, js_stop_all, "stopAll", 0));
     JS_SetModuleExport(ctx, m, "version", JS_NewCFunction(ctx, js_version, "version", 0));
     return 0;
 }
@@ -432,6 +448,7 @@ static JSModuleDef *cgmedia_module_load(JSContext *ctx, const char *moduleName) 
         JS_AddModuleExport(ctx, m, "poll");
         JS_AddModuleExport(ctx, m, "cmd");
         JS_AddModuleExport(ctx, m, "stop");
+        JS_AddModuleExport(ctx, m, "stopAll");
         JS_AddModuleExport(ctx, m, "version");
         return m;
     }

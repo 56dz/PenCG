@@ -10,7 +10,19 @@
     "diag": "pages/diag/diag.js"
   },
   "props": {
-    "supportUnInstall": true
+    "supportUnInstall": true,
+    "page_rotation_sku": {
+      "y16": {
+        "index": 270,
+        "detail": 270,
+        "search": 270,
+        "mine": 270,
+        "login": 270,
+        "play": 270,
+        "queue": 270,
+        "diag": 270
+      }
+    }
   },
   "options": {
     "style": {

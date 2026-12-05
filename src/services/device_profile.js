@@ -79,8 +79,132 @@ export const KNOWN_MODELS = {
    * 这个运行时（QuickJS）到底怎么编译 /x6/i 没有先例可参照，
    * 而机型识别只是日志标注用途，不值得为它冒构建或运行期的险。 */
   x6p: { tag: 'x6', width: 960, height: 266, panelXOffset: 107, planeId: 76, swScale: 0 },
-  x7p: { tag: 'x7', width: 936, height: 280, panelXOffset: 0, planeId: -1, swScale: 1 }
+  x7p: { tag: 'x7', width: 936, height: 280, panelXOffset: 0, planeId: -1, swScale: 1 },
+  x3s: { tag: 'x3s', width: 800, height: 254, panelXOffset: 113, planeId: -1, swScale: 0 },
+  p5:  { tag: 'p5',  width: 960, height: 266, panelXOffset: 107, planeId: -1, swScale: 0 },
+  x7:  { tag: 'x7',  width: 960, height: 266, panelXOffset: 107, planeId: -1, swScale: 0 }
 };
+
+export function readCachedHwProfile() {
+  try {
+    const raw = readCustomEnv('pencgHwProfile');
+    if (!raw || typeof raw !== 'string') return null;
+    const p = JSON.parse(raw);
+    if (!p || !(p.width >= 320 && p.width <= 2560) || !(p.height >= 120 && p.height <= 2560)) {
+      return null;
+    }
+    return p;
+  } catch (e) {
+    return null;
+  }
+}
+
+export function saveCachedHwProfile(p) {
+  try {
+    const f = typeof $falcon !== 'undefined' ? $falcon : null;
+    const c = f && f.env ? f.env.custom : null;
+    if (!c || typeof c.$set !== 'function' || !p) return false;
+    c.$set('pencgHwProfile', JSON.stringify(p));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+export function deriveProfileFromHw(hw) {
+  if (!hw || !hw.ok) return null;
+  const w = Math.round(num(hw.width, 0));
+  const h = Math.round(num(hw.height, 0));
+  if (!(w >= 320 && w <= 2560) || !(h >= 120 && h <= 2560)) return null;
+  const dRaw = Math.round(num(hw.direction, 270));
+  const rot = (dRaw === 0 || dRaw === 90 || dRaw === 180 || dRaw === 270) ? dRaw : 270;
+  const tag = (String(hw.model || '') + ' ' + String(hw.hostname || '')).toLowerCase();
+
+  const isX6p = tag.indexOf('melon') >= 0 || (tag.indexOf('x6') >= 0 && tag.indexOf('x7') < 0);
+  const isX7p = tag.indexOf('x7pro') >= 0 || tag.indexOf('x7 pro') >= 0 ||
+    tag.indexOf('y02') >= 0 || (h === 280 && (w === 936 || w === 960));
+  const isX7 = !isX7p && (tag.indexOf('orange') >= 0 || tag.indexOf('x7') >= 0);
+  const isX3s = tag.indexOf('cherry') >= 0 || tag.indexOf('x3s') >= 0;
+  const isP5 = tag.indexOf('almond') >= 0 || tag.indexOf('p5') >= 0;
+  const isSpaceX = tag.indexOf('spacex') >= 0 || tag.indexOf('y16') >= 0;
+
+  let model = 'generic';
+  if (isX6p) model = 'x6p';
+  else if (isX7p) model = 'x7p';
+  else if (isX7) model = 'x7';
+  else if (isX3s) model = 'x3s';
+  else if (isP5) model = 'p5';
+  else if (isSpaceX) model = 'spacex';
+
+  const xo = Math.max(0, Math.round(num(hw.xoffset, 0)));
+  const yo = Math.max(0, Math.round(num(hw.yoffset, 0)));
+  let panelXOffset = 0;
+  let panelYOffset = 0;
+  if (isX7p) {
+    panelXOffset = 0;
+    panelYOffset = 0;
+  } else if (rot === 270 || rot === 90) {
+    panelXOffset = yo;
+    panelYOffset = xo;
+  } else {
+    panelXOffset = xo;
+    panelYOffset = yo;
+  }
+
+  let effW = w;
+  let effH = h;
+  let effRot = rot;
+  if (isSpaceX && h > w) {
+    /* SpaceX (Y16-3562) 物理竖屏 720x1328，通过 app.json props.page_rotation_sku.y16=270
+     * 强制横屏渲染，横屏后的逻辑视口为 1328x720；视频流按 cfg.json 的 video_direction=90/270 旋转。 */
+    effW = h;
+    effH = w;
+    effRot = rot === 180 ? 90 : 270;
+  }
+
+  return {
+    width: effW,
+    height: effH,
+    panelXOffset: panelXOffset,
+    panelYOffset: panelYOffset,
+    panelH: effW,
+    panelW: effH,
+    rotation: effRot,
+    planeId: isX6p ? 76 : -1,
+    swScale: isX7p ? 1 : 0,
+    model: model,
+    hostname: String(hw.hostname || ''),
+    dtModel: String(hw.model || ''),
+    osVersion: String(hw.version || ''),
+    arch: String(hw.arch || ''),
+    hasGst: !!hw.hasGst,
+    hasMpp: !!hw.hasMpp
+  };
+}
+
+export function applyNativeDeviceInfo(hw) {
+  const p = deriveProfileFromHw(hw);
+  if (!p) return null;
+  saveCachedHwProfile(p);
+  const prev = BOOT_CACHE || {};
+  const keepOverride = prev.source === 'force' || prev.source === 'custom';
+  BOOT_CACHE = {
+    cfg: {
+      width: keepOverride && prev.cfg && prev.cfg.width > 0 ? prev.cfg.width : p.width,
+      height: p.height
+    },
+    hw: p,
+    source: keepOverride ? prev.source : 'native',
+    model: p.model,
+    device: prev.device || null,
+    note: 'native cfg.json ' + p.width + 'x' + p.height +
+      ' rot=' + p.rotation + ' xoff=' + p.panelXOffset +
+      ' plane=' + p.planeId + ' swScale=' + p.swScale +
+      ' host=' + (p.hostname || '-') + ' dt=' + (p.dtModel || '-'),
+    layoutFixed: false
+  };
+  return p;
+}
 
 function num(v, fallback) {
   const n = typeof v === 'number' ? v : parseFloat(v);
@@ -266,19 +390,26 @@ function panelXOffsetFor(model, canvasH) {
  * panel* 是 KMS 合成面在物理面板上的占位（换算见 cm_gst.c 的 apply_rect）。 */
 export function canvasGeom() {
   const b = BOOT_CACHE;
+  const hw = (b && b.hw) || null;
   const w = (b && b.cfg && b.cfg.width > 0) ? b.cfg.width : FALLBACK_WIDTH;
   const h = (b && b.cfg && b.cfg.height > 0) ? b.cfg.height : FALLBACK_HEIGHT;
   const dev = (b && b.model) || null;
+  const ref = dev ? KNOWN_MODELS[dev] : null;
+  const panelXOffset = hw ? hw.panelXOffset : panelXOffsetFor(dev, h);
+  const panelYOffset = hw ? hw.panelYOffset : 0;
+  const rotation = hw ? hw.rotation : 270;
+  const planeId = hw ? hw.planeId : (ref ? ref.planeId : 76);
+  const swScale = hw ? hw.swScale : (ref ? ref.swScale : 0);
   return {
     width: w,
     height: h,
-    /* 面板换算参数：合成面旋转 90° 后占面板 panelH（= 画布宽度）、
-     * panelW（= 画布高度），横向起点 panelXOffset。
-     * X6 Pro 实测 107 / 960 / 266，与 cm_gst.c 的历史 #define 完全一致；
-     * 认不出机型时由 panelXOffsetFor() 推导（见该函数注释）。 */
-    panelXOffset: panelXOffsetFor(dev, h),
+    panelXOffset: panelXOffset,
+    panelYOffset: panelYOffset,
     panelH: w,
     panelW: h,
+    rotation: rotation,
+    planeId: planeId,
+    swScale: swScale,
     model: dev,
     source: (b && b.source) || 'fallback'
   };
@@ -321,19 +452,32 @@ export function stageVideoRect() {
 /* 启动期一次性算好的 profile。app.js 只读 cfg.width。 */
 export function bootProfile() {
   const picked = pickDesignWidth({});
-  const w = picked.width > 0 ? picked.width : FALLBACK_WIDTH;
+  const cachedHw = readCachedHwProfile();
+  let w = picked.width > 0 ? picked.width : FALLBACK_WIDTH;
+  let h = envViewportUsable(picked.device) ? picked.device.height : FALLBACK_HEIGHT;
+  let source = picked.source;
+  let model = picked.model;
+  let note = picked.note;
+  if (picked.source === 'fallback' && cachedHw) {
+    w = cachedHw.width;
+    h = cachedHw.height;
+    source = 'hw-cache';
+    model = cachedHw.model || model;
+    note = 'cached native cfg.json ' + w + 'x' + h +
+      ' rot=' + cachedHw.rotation + ' xoff=' + cachedHw.panelXOffset +
+      ' plane=' + cachedHw.planeId + ' swScale=' + cachedHw.swScale;
+  }
   const out = {
     cfg: {
       width: w,
-      // 高度不参与 setViewPort，只作日志参考：env 可信时用它，否则用 X6 基线。
-      height: envViewportUsable(picked.device) ? picked.device.height : FALLBACK_HEIGHT
+      height: h
     },
-    source: picked.source,
-    model: picked.model,
+    hw: cachedHw || null,
+    source: source,
+    model: model,
     device: picked.device,
-    note: picked.note,
-    /* 布局侧的已知缺口，供日志与文档引用。 */
-    layoutFixed: w !== FALLBACK_WIDTH
+    note: note,
+    layoutFixed: false
   };
   BOOT_CACHE = out;
   return out;

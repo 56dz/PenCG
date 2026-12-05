@@ -24,6 +24,9 @@ const S = {
    * 不加这个闸门，用户在云游戏里刚点开输入框，整局就被拆掉了。
    * PenBili 用同样的 imBusy 守卫（src/pages/index/index.vue:3298-3310）。 */
   imBusy: false,
+  /* App 级真退后台标志与页面回调：app.onHide 停流后通知 play 页停止轮询与重连。 */
+  appHidden: false,
+  onAppHide: null,
   /* 网络波动策略：'smooth' | 'quality'。由 startPlay 从调用方传入、
      由 setPolicy 热改；只影响 native 闸门（cm_cfg.policy）与 JS 侧判据。 */
   policy: 'smooth'
@@ -574,8 +577,12 @@ export async function startMedia() {
     // 下发而不是写死，是因为不同机型的合成面在面板上的横向起点/占位不同
     // （X6 Pro 实测 107/266/960；X7 Pro 待测）。见 native/csrc/cgmedia/cm_gst.c。
     panelXOffset: canvasGeom().panelXOffset,
+    panelYOffset: canvasGeom().panelYOffset,
     panelH: canvasGeom().panelH,
     panelW: canvasGeom().panelW,
+    rotation: canvasGeom().rotation,
+    planeId: canvasGeom().planeId,
+    swScale: canvasGeom().swScale,
     codec: 'h264',
     // ★ 取证开关（对比实验用）：DEV_NO_RTCP=1 时 native 不发任何上行 RTCP
     // （PLI/NACK/RR），用于二分「网关是否因为我们的上行 RTCP 而停推」。
@@ -720,6 +727,37 @@ export function setVideoVisible(on) {
   }
 }
 
+export function setAppHidden(hidden) {
+  const on = !!hidden;
+  S.appHidden = on;
+  try {
+    if (typeof $falcon !== 'undefined' && $falcon) $falcon.__pencgAppHidden = on;
+  } catch (e) {
+    /* ignore */
+  }
+  if (on && typeof S.onAppHide === 'function') {
+    const fn = S.onAppHide;
+    try {
+      fn();
+    } catch (e) {
+      logWarn('[media] onAppHide 回调异常: ' + ((e && e.message) || e));
+    }
+  }
+}
+
+export function isAppHidden() {
+  if (S.appHidden) return true;
+  try {
+    return typeof $falcon !== 'undefined' && $falcon && !!$falcon.__pencgAppHidden;
+  } catch (e) {
+    return false;
+  }
+}
+
+export function setAppHideHandler(fn) {
+  S.onAppHide = typeof fn === 'function' ? fn : null;
+}
+
 /* 当前正在播放的 game_code。app 级 onHide 要用它释放机位 —— 页面级回调
    在真机上根本不触发，App 里拿不到 play 页的 this.code，只能从这里问。 */
 export function currentGameCode() {
@@ -742,6 +780,13 @@ export async function stopPlay() {
       /* ignore */
     }
     S.mediaId = 0;
+  } else if (globalThis.__cgMedia && typeof globalThis.__cgMedia.stopAll === 'function') {
+    /* 若跨 JS 上下文导致当前模块拿不到 mediaId，退回 native 全量清场 */
+    try {
+      globalThis.__cgMedia.stopAll();
+    } catch (e) {
+      /* ignore */
+    }
   }
   if (S.wsId && globalThis.__cgNet) {
     try {
@@ -751,5 +796,6 @@ export async function stopPlay() {
     }
     S.wsId = 0;
   }
+  S.wsState = 'closed';
   S.phase = 'closed';
 }

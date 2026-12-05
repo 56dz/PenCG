@@ -626,8 +626,10 @@ int cm_cmd_apply(cm_sess *s, const char *op, const char *json) {
              * 改用 READY 重置：不销毁 appsrc/caps，只让 kmssink 重新分配
              * plane 并重读 render-rectangle（这是放大 1x1 的唯一可靠途径，
              * 见 cm_box_reset_rect 的注释）。 */
-            cm_box_reset_rect(s->vbox, s->cfg.rect_x, s->cfg.rect_y,
-                              s->cfg.rect_w, s->cfg.rect_h);
+            if (s->vbox) {
+                cm_box_reset_rect(s->vbox, s->cfg.rect_x, s->cfg.rect_y,
+                                  s->cfg.rect_w, s->cfg.rect_h);
+            }
             s->video_hidden = 0;
             /* READY 把管线里所有元素都 flush 了，视频侧要从下一帧重新起，
              * 所以视频就绪标志与 media 事件闸门都复位，让 JS 重新拿到出画事件。 */
@@ -644,7 +646,7 @@ int cm_cmd_apply(cm_sess *s, const char *op, const char *json) {
             CM_LOGI("#%d video plane shown (READY reset)", s->id);
         }
         pthread_mutex_unlock(&s->gst_mu);
-        if (on) cm_send_pli(s);
+        if (on && !s->cfg.no_rtcp) cm_send_pli(s);
         cm_emit(s, "{\"t\":\"videovis\",\"on\":%d}", on ? 1 : 0);
         return 0;
     }

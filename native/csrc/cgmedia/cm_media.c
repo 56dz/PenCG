@@ -175,7 +175,7 @@ static void emit_stat(cm_sess *s) {
                         (unsigned long long)s->stats.vid_relax);
             } else if (s->have_kf && s->stats.vid_au_drop > 0) {
                 CM_LOGW("#%d packet loss seen (lost=%llu auDrop=%llu pDrop=%llu dup=%llu "
-                        "reorder=%llu nack=%llu recov=%llu staleRtx=%llu relax=%llu gapForgot=%llu "
+                        "reorder=%llu jbReord=%llu nack=%llu recov=%llu staleRtx=%llu relax=%llu gapForgot=%llu "
                         "sliceUnknown=%llu frameGap=%llu) "
                         "— broken AUs dropped, not shown",
                         s->id, (unsigned long long)s->stats.vid_lost,
@@ -183,6 +183,7 @@ static void emit_stat(cm_sess *s) {
                         (unsigned long long)s->stats.vid_p_drop,
                         (unsigned long long)s->stats.vid_dup,
                         (unsigned long long)s->stats.vid_reorder,
+                        (unsigned long long)s->stats.vid_jb_reordered,
                         (unsigned long long)s->stats.vid_nack_sent,
                         (unsigned long long)s->stats.vid_nack_recovered,
                         (unsigned long long)s->stats.vid_stale_rtx,
@@ -201,7 +202,7 @@ static void emit_stat(cm_sess *s) {
             "\"consentSent\":%llu,\"consentResp\":%llu,"
             "\"rxOther\":%llu,\"aPkts\":%llu,\"aBytes\":%llu,"
             "\"auDrop\":%llu,\"gateDrop\":%llu,\"kfReq\":%llu,\"dup\":%llu,"
-            "\"reorder\":%llu,\"spsInject\":%llu,\"rtcpIn\":%llu,\"rrSent\":%llu,"
+            "\"reorder\":%llu,\"jbReord\":%llu,\"spsInject\":%llu,\"rtcpIn\":%llu,\"rrSent\":%llu,"
             "\"nackSent\":%llu,\"nackReq\":%llu,\"nackRecovered\":%llu,"
             "\"relax\":%llu,\"relaxDrop\":%llu,\"staleRtx\":%llu,\"pDrop\":%llu,"
             /* join = 「一个残缺的切片组被接回同一帧」的次数（cm_rtp.c 的
@@ -247,6 +248,7 @@ static void emit_stat(cm_sess *s) {
             (unsigned long long)s->stats.vid_kf_req,
             (unsigned long long)s->stats.vid_dup,
             (unsigned long long)s->stats.vid_reorder,
+            (unsigned long long)s->stats.vid_jb_reordered,
             (unsigned long long)s->stats.vid_sps_inject,
             (unsigned long long)s->stats.rx_rtcp,
             (unsigned long long)s->rr_count,
@@ -294,7 +296,7 @@ static void emit_stat(cm_sess *s) {
              *   两个都不动        → 根本没数据到，问题在上游/网关
              * 把这行留在生产日志里，是因为「有声音没画面」这类报障只能靠它定位，
              * 而 cm_emit 的 stat JSON 不进日志文件。 */
-            CM_LOGI("#%d video sink pushed=%llu parsed=%llu vdecin=%llu decoded=%llu shown=%llu queue=%llu recov=%llu join=%llu holdRel=%llu gapForgot=%llu gapLate=%llu auRep=%llu sliceUnknown=%llu frameGap=%llu%s", s->id,
+            CM_LOGI("#%d video sink pushed=%llu parsed=%llu vdecin=%llu decoded=%llu shown=%llu queue=%llu recov=%llu jbReord=%llu join=%llu holdRel=%llu gapForgot=%llu gapLate=%llu auRep=%llu sliceUnknown=%llu frameGap=%llu%s", s->id,
                     (unsigned long long)cm_box_pushed(s->vbox),
                     (unsigned long long)cm_box_parsed(s->vbox),
                     (unsigned long long)cm_box_vdecin(s->vbox),
@@ -302,6 +304,7 @@ static void emit_stat(cm_sess *s) {
                     (unsigned long long)cm_box_shown(s->vbox),
                     (unsigned long long)cm_box_queue_depth(s->vbox),
                     (unsigned long long)cm_box_recoveries(s->vbox),
+                    (unsigned long long)s->stats.vid_jb_reordered,
                     (unsigned long long)cm_rtp_au_joined(),
                     (unsigned long long)cm_rtp_au_hold_released(),
                     (unsigned long long)cm_rtp_gap_forgot(),
@@ -541,6 +544,7 @@ void cm_media_loop(cm_sess *s) {
                 s_vwd_last_pushed = vpushed;
                 s_vwd_last_shown = vshown;
                 s_vwd_last_decoded = vdecoded;
+                s_sink_backlog_avg = 0;
                 s_vwd_dec_since = 0;
                 s_vwd_recovers = 0;
                 s_vwd_frozen_since = 0;

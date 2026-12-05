@@ -10,6 +10,7 @@
  * 拆除顺序很关键：GST_STATE_NULL → unref，否则 KMS 平面不释放，UI 永远被盖住。
  */
 #include <pthread.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,11 +97,17 @@ extern void gst_debug_set_threshold_from_string(const char *str, int reset);
 extern void gst_debug_add_log_function(void *func, void *user_data, void *notify);
 extern const char *gst_debug_message_get(void *message);
 extern GstCaps *gst_caps_from_string(const char *string);
-extern void gst_caps_unref(GstCaps *caps);
+extern void gst_mini_object_unref(void *mini_object);
+static inline void gst_caps_unref(GstCaps *caps) {
+    if (caps) gst_mini_object_unref((void *)caps);
+}
 extern int gst_util_set_object_arg(void *object, const char *name, const char *value);
+extern void *g_object_class_find_property(void *oclass, const char *property_name);
 extern GstBuffer *gst_buffer_new_allocate(void *allocator, size_t size, void *params);
 extern size_t gst_buffer_fill(GstBuffer *buffer, size_t offset, const void *src, size_t size);
-extern void gst_buffer_unref(GstBuffer *buf);
+static inline void gst_buffer_unref(GstBuffer *buf) {
+    if (buf) gst_mini_object_unref((void *)buf);
+}
 /* ---- buffer 标志位（bug3/bug4：给非关键帧打 DELTA_UNIT）----
  * 为什么用函数而不是 GST_BUFFER_FLAGS()/GST_BUFFER_PTS() 宏：那两个宏是
  * gstbuffer.h 里的**结构体字段**宏，本进程没有 GStreamer 头文件（本文件全部
@@ -137,7 +144,9 @@ extern int gst_buffer_set_flags(GstBuffer *buf, unsigned int flags);
 typedef struct _GstEvent GstEvent;
 extern GstEvent *gst_event_new_flush_start(void);
 extern GstEvent *gst_event_new_flush_stop(int reset_time);
-extern void gst_event_unref(GstEvent *event);
+static inline void gst_event_unref(GstEvent *event) {
+    if (event) gst_mini_object_unref((void *)event);
+}
 extern int gst_pad_push_event(GstPad *pad, GstEvent *event);
 extern GstPad *gst_element_get_static_pad(GstElement *element, const char *name);
 
@@ -159,16 +168,40 @@ extern unsigned long gst_pad_add_probe(GstPad *pad, GstPadProbeType mask,
 extern void gst_app_src_set_caps(GstAppSrc *appsrc, GstCaps *caps);
 extern GstFlowReturn gst_app_src_push_buffer(GstAppSrc *appsrc, GstBuffer *buffer);
 extern void gst_app_src_set_max_bytes(GstAppSrc *appsrc, unsigned long long max);
-extern void gst_app_src_set_leaky_type(GstAppSrc *appsrc, int leaky);
-/* ★ 2026-11-16 新增：给 appsrc 的内部队列加「条数」上限，并把队列水位读出来。
- * 只设 max_bytes（2MB）是不够的：本局的 AU 大多只有 100~600 字节，138 帧
- * 才 ~140KB，离 2MB 差了十几倍，leaky 压根没触发，于是解码器停摆后
- * 队列能静静堆到 4~5 秒的陈旧帧 —— 就算之后恢复，也会先播一大段过时画面。
- * 加 max_buffers=30（约 1 秒）把「陈旧度」钉在可接受范围，同时 leaky 仍然
- * 生效（不会阻塞收包线程，这一点必须保住：见 cm_box_create 末尾注释）。
- * 这两个符号在真机 /usr/lib/libgstapp-1.0.so.0 的 .dynsym 里都确认存在。 */
-extern void gst_app_src_set_max_buffers(GstAppSrc *appsrc, unsigned long long max);
-extern unsigned long long gst_app_src_get_current_level_buffers(GstAppSrc *appsrc);
+/* ★ 多机型 GStreamer 1.14 / 1.22 兼容：
+ * RK3566 机型（X3s / P5）搭载 GStreamer 1.14.4，libgstapp-1.0.so.0 不导出
+ * gst_app_src_set_leaky_type / set_max_buffers / get_current_level_buffers
+ * （1.20+ 新增）。改为运行期 dlsym 解析：1.22 设备（X6 Pro / X7）照常生效，
+ * 1.14 设备不再因 undefined symbol 导致整个 libjsapi_cgmedia.so 加载失败。 */
+typedef void (*fn_appsrc_set_leaky_t)(GstAppSrc *, int);
+typedef void (*fn_appsrc_set_max_buf_t)(GstAppSrc *, unsigned long long);
+typedef unsigned long long (*fn_appsrc_get_lvl_buf_t)(GstAppSrc *);
+static fn_appsrc_set_leaky_t   g_fn_set_leaky = NULL;
+static fn_appsrc_set_max_buf_t g_fn_set_max_buf = NULL;
+static fn_appsrc_get_lvl_buf_t g_fn_get_lvl_buf = NULL;
+static int g_appsrc_syms_resolved = 0;
+
+static void resolve_appsrc_syms(void) {
+    if (g_appsrc_syms_resolved) return;
+    g_appsrc_syms_resolved = 1;
+    g_fn_set_leaky   = (fn_appsrc_set_leaky_t)dlsym(RTLD_DEFAULT, "gst_app_src_set_leaky_type");
+    g_fn_set_max_buf = (fn_appsrc_set_max_buf_t)dlsym(RTLD_DEFAULT, "gst_app_src_set_max_buffers");
+    g_fn_get_lvl_buf = (fn_appsrc_get_lvl_buf_t)dlsym(RTLD_DEFAULT, "gst_app_src_get_current_level_buffers");
+}
+
+static void appsrc_set_leaky_compat(GstAppSrc *appsrc, int leaky) {
+    resolve_appsrc_syms();
+    if (g_fn_set_leaky) g_fn_set_leaky(appsrc, leaky);
+}
+static void appsrc_set_max_buffers_compat(GstAppSrc *appsrc, unsigned long long max) {
+    resolve_appsrc_syms();
+    if (g_fn_set_max_buf) g_fn_set_max_buf(appsrc, max);
+}
+static unsigned long long appsrc_get_level_buffers_compat(GstAppSrc *appsrc) {
+    resolve_appsrc_syms();
+    if (g_fn_get_lvl_buf) return g_fn_get_lvl_buf(appsrc);
+    return 0;
+}
 extern void gst_app_src_set_stream_type(GstAppSrc *appsrc, int type);
 extern GstFlowReturn gst_app_src_end_of_stream(GstAppSrc *appsrc);
 extern int gst_app_src_get_type(void);
@@ -196,7 +229,9 @@ extern void gst_message_parse_error(GstMessage *msg, GErrorDetail **err,
                                     char **debug);
 extern void gst_message_parse_warning(GstMessage *msg, GErrorDetail **err,
                                       char **debug);
-extern void gst_message_unref(GstMessage *msg);
+static inline void gst_message_unref(GstMessage *msg) {
+    if (msg) gst_mini_object_unref((void *)msg);
+}
 
 
 /* g_object_set 的 gobject 符号在 libgobject；gst_util_set_object_arg 在 libgstreamer */
@@ -214,8 +249,12 @@ struct cm_box {
      * 存一份而不是每次 apply_rect 时读 s->cfg，是因为 apply_rect 可能被
      * cm_box_set_rect 在会话已经改过 cfg 之后调用，拷贝快照语义更清楚。 */
     int panel_x_offset;
+    int panel_y_offset;
     int panel_h;
     int panel_w;
+    int rotation;
+    int plane_id;
+    int sw_scale;
     uint64_t pushed;
     uint64_t pushed_bytes;
     /* ★ 真·上屏帧计数：kmssink 的 sink pad 上挂 BUFFER 探针数出来的。
@@ -396,129 +435,73 @@ static int gst_ensure(void) {
  * （真机验证：拆除后 `plane_mask` 稳定为 1，即只剩 weston）。
  *
  * 注：`gst-inspect-1.0 kmssink` 真机核实存在该属性，Default: true。 */
-#define KMS_SINK_PROPS \
-    " ! kmssink name=vsink plane-id=76 driver-name=rockchip " \
-    "force-aspect-ratio=false can-scale=true sync=false restore-crtc=false"
+static void format_kms_sink(char *buf, size_t cap, int plane_id, int sw_scale) {
+    char plane_part[32];
+    if (plane_id > 0) snprintf(plane_part, sizeof(plane_part), "plane-id=%d ", plane_id);
+    else plane_part[0] = '\0';
+    snprintf(buf, cap,
+             "%s ! kmssink name=vsink %sdriver-name=rockchip "
+             "force-aspect-ratio=false can-scale=%s sync=false restore-crtc=false",
+             sw_scale ? " ! videoscale" : "",
+             plane_part,
+             sw_scale ? "false" : "true");
+}
 
-static const char *video_pipeline_fmt(char *out, size_t outlen, int use_fdsrc, int fd) {
-    /* rect 不在这里拼；由 apply_rect() 用 gst_util_set_object_arg 单独设 */
-    /* 【旋转必须在解码器里做】面板 480x960 竖屏、逻辑画布 960x266 横屏，
-     * weston 合成 UI 时替我们转了 90°，但 KMS 视频平面**绕过了 weston**，
-     * 所以必须自己转。硬旋转走不通：modetest 实测 Esmart1 的 rotation 属性
-     * 只有 rotate-0/reflect-y，**没有 rotate-90/270**，所以交给解码器：
-     * mppvideodec 的 rotation 属性会在 VPU 内完成旋转，输出直接是
-     * 竖的（1600x900 -> 900x1600），下游 render-rectangle 的 266x473 才是对的。
-     * 270 这个值是与本机同面板、同 PANEL_X_OFFSET 的 PenBili 真机 A/B 结论
-     * （PenBili/native/csrc/player.c:539-548：rotation=90 会整体倒置，270 正确）。 */
-    /* 【bug3/bug4 修复：解码器错误策略】真机 gst-inspect-1.0 mppvideodec 核实：
-     *   ignore-error  布尔, Default: true   —— 解码出错时是「只 warn 继续」还是「上报致命错误」
-     *   max-errors    整数, Range -1..2^31-1, Default: -1 —— -1 = 不限次数
-     * 两个属性都存在且可设。这里显式写死，不依赖插件默认值。
-     * 【★ 2026-11-18 反转：恢复插件默认值，并加 discard-corrupted-frames ★】
-     *
-     * 曾经设 `ignore-error=false max-errors=16`（理由是「让坏帧变成 GST_MSG_ERROR
-     * 被 cm_box_drain_bus 抓进日志，而不是悄悄糊在屏幕上」）。1.3.1 ~ 1.3.8 的
-     * 真机数据把这套策略证伪了：
-     *
-     *   - 冻结现场永远是 `pushed/parsed/vdecin 继续涨，decoded 死钉`
-     *     （1.3.5 五段探针，缺口稳定 43~58 帧）；
-     *   - 同时 `bus ERROR`=0、`marked failed`=0、`appsrc push flow`=0 ——
-     *     **一条 ERROR 都没有**。也就是说 ignore-error=false 并没有把
-     *     「解码出问题」翻译成可见的错误，反而让 MPP 内部停摆后完全静默；
-     *   - 同一份码流（au.h264，300 帧）走 `filesrc ! h264parse ! mppvideodec`
-     *     在**同一台设备**上 raw=414720000 一帧不丢；
-     *   - 同机型 PenBili 的可用管线（native/csrc/player.c）用的是**插件默认值**
-     *     （ignore-error=true、max-errors=-1），从不设置这两个属性。
-     *
-     * 所以现在跟 PenBili 对齐：让解码器「坏帧就丢、继续解」。
-     *
-     * 【★ 2026-11-18 二次反转：discard-corrupted-frames 必须关掉 ★】
-     *
-     * 1.3.9 同时改了两件事：ignore-error 恢复默认（对，保留）与
-     * discard-corrupted-frames=false（错，撤掉）。后者是「把 MPP 标记为损坏的
-     * 帧直接丢弃、不输出」，于是这些帧本该刷新的宏块永远留在旧内容上，
-     * 直到下一个 IDR 才被重画 —— 而实测 IDR 间隔可达 604 秒。
-     *
-     * 与真机症状完全吻合：
-     *   - 白天校园网（7 会话 94 次丢包）「一直存在马赛克残留」；
-     *   - 18:56 原神「从全白加载界面进游玩界面，白色像素残留、画面特别亮」
-     *     —— 全白画面留下的宏块没人重画；
-     *   - 同一晚 #4 会话 drop broken=0、AU 全部完整，仍然有残留：
-     *     说明残留来自被静默丢弃的损坏帧，而不是我们组帧出错。
-     *   - 反证：1.3.6~1.3.8 期间（discard=false，只有 ignore-error 反复调）
-     *     从没收到过「像素残留」投诉。
-     *
-     * 改回 false 后损坏帧会被输出（局部花一下），但下一帧正常 P 帧会把它
-     * 重画掉，残留只持续一两帧而不是残留到几分钟后的下个 IDR。参考帧污染
-     * 的风险由 RTP 层的残缺 AU 拦截兜底（drop broken P AU / IDR AU）。 */
-    /* ★ 2026-11-17 A/B 实验：源改成 format=bytes，彻底不让时间轴参与调度。
-     *
-     * 现场（1.3.5 五段探针）：健康期 `pushed==parsed==vdecin==decoded==shown`，
-     * 一旦冻结就变成 `pushed 2069 / parsed 2074 / vdecin 2074 / decoded 1943`，
-     * 即 131 帧进了 mppvideodec 的 sink pad 却一帧都没从 src pad 出来。
-     * 同步排除：appsrc 无积压（queue=0）、h264parse 无丢帧（parsed==vdecin）、
-     * 无 MPP 硬件复位（dmesg 无 resetting）、无解码错误（bus ERROR=0）、
-     * 无 dma-buf 泄漏（fd/dmabuf 计数稳定）。⇒ 停摆在解码器内部。
-     *
-     * 最可疑的是时间轴：原来源是 `format=time do-timestamp=true`，appsrc 会按
-     * **到达时刻**给每个 buffer 打绝对时钟戳。RTP 层一丢包（`rtp gap: lost N`）
-     * 我们就少推几帧，下一个 buffer 的时间戳随即出现跳跃 —— 解码器侧的时间线
-     * 因此断裂。这与 bug3/bug4 那次「kmssink sync=true 因时间轴错位整体丢帧」
-     * 是同一类故障，只是这次发生在解码器而不是 sink。
-     *
-     * 改成 `format=bytes` 后 appsrc 只维护字节 offset、不产生时间戳，
-     * h264parse 拿不到依赖时间的 segment，解码器也就无从「按时间轴判弃帧」。
-     * 下游 kmssink 本来就是 `sync=false`（见 KMS_SINK_PROPS 上方长注释），
-     * 不依赖 PTS 调度，所以这条链上没有东西需要时间戳。
-     * ⚠ 这是可回退的单点改动：出问题把这一段换回原来的两行即可。 */
-    /* ★ 2026-11-18：源从 appsrc 换成 fdsrc（见 struct cm_box 里 use_fdsrc 注释）。
-     * use_fdsrc=0 时退回老 appsrc 行为，用于真机 A/B。
-     * 注意 fdsrc 不能给 caps 属性（它只吐 bytes，caps 由下游 h264parse 定），
-     * 所以这里只在 appsrc 分支拼 caps。 */
+static const char *video_pipeline_fmt(char *out, size_t outlen, int use_fdsrc, int fd,
+                                      int rotation, int plane_id, int sw_scale) {
+    char rot_part[32];
+    char kms_part[256];
+    if (rotation == 90 || rotation == 180 || rotation == 270) {
+        snprintf(rot_part, sizeof(rot_part), " rotation=%d", rotation);
+    } else {
+        rot_part[0] = '\0';
+    }
+    format_kms_sink(kms_part, sizeof(kms_part), plane_id, sw_scale);
     if (use_fdsrc) {
-        /* ⚠ 这里**不能**加 capsfilter。
-         *
-         * 2026-11-18 真机实测踩了两次：
-         *   a) 只给 fdsrc 一个 `video/x-h264,stream-format=byte-stream,alignment=au`
-         *      的 capsfilter → 立刻报
-         *        "Filter caps do not completely specify the output format
-         *         Output caps are unfixed: video/x-h264, width=[1,32767],
-         *         height=[1,32767], framerate=[0/1,...]"
-         *      然后 `pipeline doesn't want to preroll` + fdsrc
-         *      `Internal data stream error / streaming stopped, reason error (-5)`。
-         *      原因：那个 capsfilter 把 width/height/framerate 留成了范围，
-         *      capsfilter 要求输出 caps 必须 fixed，于是它直接拒绝第一个 buffer。
-         *   b) 干脆不加 capsfilter → `fdsrc ! h264parse ! mppvideodec` 正常：
-         *      同一份 au.h264（300 帧）经 FIFO 灌进去，filesink 实测
-         *      raw=414720000 = 300 帧，一帧不丢。
-         * h264parse 自己会从字节流里扫 start code 并产出 fixed caps，
-         * 不需要我们在前面指定。 */
         snprintf(out, outlen,
                  "fdsrc name=vsrc fd=%d blocksize=%d ! "
-                 "h264parse name=vparse ! mppvideodec name=vdec rotation=270 "
-                 "ignore-error=true max-errors=-1 discard-corrupted-frames=false ! videoconvert" KMS_SINK_PROPS,
-                 fd, CM_PIPE_BLOCKSIZE);
+                 "h264parse name=vparse ! mppvideodec name=vdec%s ! videoconvert%s",
+                 fd, CM_PIPE_BLOCKSIZE, rot_part, kms_part);
     } else {
         snprintf(out, outlen,
                  "appsrc name=vsrc is-live=true format=bytes do-timestamp=false "
                  "caps=video/x-h264,stream-format=byte-stream,alignment=au "
-                 "! h264parse name=vparse ! mppvideodec name=vdec rotation=270 "
-                 "ignore-error=true max-errors=-1 discard-corrupted-frames=false ! videoconvert" KMS_SINK_PROPS);
+                 "! h264parse name=vparse ! mppvideodec name=vdec%s ! videoconvert%s",
+                 rot_part, kms_part);
     }
     return out;
 }
 
-static const char *video_pipeline_soft(char *out, size_t outlen) {
-    /* 软解兜底分支：avdec_h264 没有 rotation 属性，用 videoflip 做同样的旋转。
-     * videoflip 的 method 枚举：1=clockwise(顺90) 3=counterclockwise(逆90)。
-     * 与 mppvideodec rotation=270（逆时针 90°）等价 -> method=counterclockwise。
-     * 注意显式写 method 而不是 video-direction，后者在本机型 1.22 上部分枚举不支持。 */
+static const char *video_pipeline_soft(char *out, size_t outlen,
+                                       int rotation, int plane_id, int sw_scale) {
+    const char *flip = "";
+    char kms_part[256];
+    if (rotation == 270) flip = " ! videoflip method=counterclockwise";
+    else if (rotation == 90) flip = " ! videoflip method=clockwise";
+    else if (rotation == 180) flip = " ! videoflip method=rotate-180";
+    format_kms_sink(kms_part, sizeof(kms_part), plane_id, sw_scale);
     snprintf(out, outlen,
              "appsrc name=vsrc is-live=true format=time do-timestamp=true "
              "caps=video/x-h264,stream-format=byte-stream,alignment=au "
-             "! h264parse ! avdec_h264 ! videoflip method=counterclockwise ! videoconvert"
-             KMS_SINK_PROPS);
+             "! h264parse name=vparse ! avdec_h264 name=vdec%s ! videoconvert%s",
+             flip, kms_part);
     return out;
+}
+
+/* RK3562 (GStreamer 1.22) 的 mppvideodec 支持 ignore-error / max-errors /
+ * discard-corrupted-frames，而 RK3566 (GStreamer 1.14) 没有这三个属性。
+ * 运行期按属性表条件设置：1.22 行为与历史完全一致，1.14 不再 parse_launch 失败。 */
+static void apply_vdec_optional_props(GstElement *vdec) {
+    void *cls;
+    if (!vdec) return;
+    cls = *(void **)vdec;
+    if (!cls) return;
+    if (g_object_class_find_property(cls, "ignore-error"))
+        gst_util_set_object_arg(vdec, "ignore-error", "true");
+    if (g_object_class_find_property(cls, "max-errors"))
+        gst_util_set_object_arg(vdec, "max-errors", "-1");
+    if (g_object_class_find_property(cls, "discard-corrupted-frames"))
+        gst_util_set_object_arg(vdec, "discard-corrupted-frames", "false");
 }
 
 /* ---------------- X6 Pro 音频路由：尊重系统音量 + 完整还原 ----------------
@@ -572,7 +555,10 @@ static const char *video_pipeline_soft(char *out, size_t outlen) {
  * 解析必须两步（先建 Item #n -> 名字表，再读 `: values=n` 定位）：
  * 首行 `name='Playback Path'` 也是单引号包的，取「第一对单引号」会拿到控件名本身
  * （PenBili v2.3.2 的教训）；而取「第一个 Item 行」会永远读到 OFF（我第一版踩的坑）。 */
-#define AUDIO_AMIXER_PATH "/bin/amixer"
+static const char *resolve_amixer_path(void) {
+    if (access("/bin/amixer", X_OK) == 0) return "/bin/amixer";
+    return "/usr/bin/amixer";
+}
 #define AUDIO_AMIXER_CTL  "Playback Path"
 #define AUDIO_SPK_VALUE   "SPK"
 /* card1 = aw883xx smart PA；numid=54 = Master Playback Volume = 系统音量本体。
@@ -606,7 +592,7 @@ static int audio_mixer_get_path(char *out, int n) {
     out[0] = 0;
     memset(items, 0, sizeof(items));
     snprintf(cmd, sizeof(cmd), "%s -c 0 cget name='%s' 2>/dev/null",
-             AUDIO_AMIXER_PATH, AUDIO_AMIXER_CTL);
+             resolve_amixer_path(), AUDIO_AMIXER_CTL);
     fp = popen(cmd, "r");
     if (!fp) return -1;
     {
@@ -645,7 +631,7 @@ static int audio_mixer_set_path(const char *value) {
     char cmd[256];
     if (!value || !value[0]) return -1;
     snprintf(cmd, sizeof(cmd), "%s -c 0 cset name='%s' '%s' >/dev/null 2>&1",
-             AUDIO_AMIXER_PATH, AUDIO_AMIXER_CTL, value);
+             resolve_amixer_path(), AUDIO_AMIXER_CTL, value);
     return (system(cmd) == 0) ? 0 : -1;
 }
 
@@ -662,8 +648,12 @@ static int audio_amp_read(char *out, int n) {
     int rc = -1;
     if (!out || n <= 0) return -1;
     out[0] = 0;
-    fp = popen(AUDIO_AMIXER_PATH " " AUDIO_AMP_CARD " cget " AUDIO_AMP_CTL
-               " 2>/dev/null", "r");
+    {
+        char cmd[192];
+        snprintf(cmd, sizeof(cmd), "%s %s cget %s 2>/dev/null",
+                 resolve_amixer_path(), AUDIO_AMP_CARD, AUDIO_AMP_CTL);
+        fp = popen(cmd, "r");
+    }
     if (!fp) return -1;
     {
         char line[256];
@@ -1067,7 +1057,10 @@ static int bt_detect_pcm(char *out, int n) {
     return -1;
 }
 
-#define APLAY_PATH "/bin/aplay"
+static const char *resolve_aplay_path(void) {
+    if (access("/bin/aplay", X_OK) == 0) return "/bin/aplay";
+    return "/usr/bin/aplay";
+}
 #define APLAY_LOG  "/userdisk/miniapp/data/cg_aplay.log"
 
 /* aplay 的标准参数：裸 PCM、S16LE、48k、双声道、从 stdin 读。
@@ -1169,7 +1162,7 @@ static int aplay_spawn(cm_box *b, int rate, int channels) {
         argv[i++] = "-";
         if (i >= (int)(sizeof(argv) / sizeof(argv[0]))) _exit(128); /* 不可能，纯防御 */
         argv[i] = NULL;
-        execv(APLAY_PATH, argv);
+        execv(resolve_aplay_path(), argv);
         _exit(127);   /* aplay 不存在（理论上不会）；详见 cg_aplay.log */
     }
     setpgid(pid, pid);
@@ -1314,7 +1307,36 @@ static void apply_rect(cm_box *b) {
     if (b->rect_w <= 1 && b->rect_h <= 1) {
         snprintf(buf, sizeof(buf), "<%d,%d,%d,%d>",
                  b->rect_x, b->rect_y, b->rect_w, b->rect_h);
+    } else if (b->rotation == 0) {
+        int yoff = b->panel_y_offset > 0 ? b->panel_y_offset : 0;
+        px = xoff + b->rect_x;
+        py = yoff + b->rect_y;
+        pw = b->rect_w;
+        ph = b->rect_h;
+        if (px < 0) px = 0;
+        if (py < 0) py = 0;
+        snprintf(buf, sizeof(buf), "<%d,%d,%d,%d>", px, py, pw, ph);
+    } else if (b->rotation == 90) {
+        int pw_panel = b->panel_w > 0 ? b->panel_w : 266;
+        px = xoff + (pw_panel - b->rect_y - b->rect_h);
+        py = b->rect_x;
+        pw = b->rect_h;
+        ph = b->rect_w;
+        if (px < 0) px = 0;
+        if (py < 0) py = 0;
+        snprintf(buf, sizeof(buf), "<%d,%d,%d,%d>", px, py, pw, ph);
+    } else if (b->rotation == 180) {
+        int yoff = b->panel_y_offset > 0 ? b->panel_y_offset : 0;
+        int pw_panel = b->panel_w > 0 ? b->panel_w : 266;
+        px = xoff + (ph_panel - b->rect_x - b->rect_w);
+        py = yoff + (pw_panel - b->rect_y - b->rect_h);
+        pw = b->rect_w;
+        ph = b->rect_h;
+        if (px < 0) px = 0;
+        if (py < 0) py = 0;
+        snprintf(buf, sizeof(buf), "<%d,%d,%d,%d>", px, py, pw, ph);
     } else {
+        /* rotation == 270（有道 X6 Pro / X3s / P5 / X7 / X7 Pro 标准竖屏面板） */
         px = xoff + b->rect_y;
         py = ph_panel - b->rect_x - b->rect_w;
         pw = b->rect_h;
@@ -1399,8 +1421,12 @@ cm_box *cm_box_create(cm_sess *s, int is_video) {
     b->rect_w = s->cfg.rect_w;
     b->rect_h = s->cfg.rect_h;
     b->panel_x_offset = s->cfg.panel_x_offset;
+    b->panel_y_offset = s->cfg.panel_y_offset;
     b->panel_h = s->cfg.panel_h;
     b->panel_w = s->cfg.panel_w;
+    b->rotation = s->cfg.rotation;
+    b->plane_id = s->cfg.plane_id;
+    b->sw_scale = s->cfg.sw_scale;
     /* 兜底：rect 全 0 会让 kmssink 走 fullscreen 语义（自己去做 modesetting），
      * 那会跟 weston 抢 CRTC 并卡在 PAUSED。给一个面板内的安全矩形。 */
     if (b->rect_w <= 0 || b->rect_h <= 0) {
@@ -1460,29 +1486,33 @@ cm_box *cm_box_create(cm_sess *s, int is_video) {
         }
         if (force_soft) {
             CM_LOGW("video: forcing software h264 decoder (%s exists)", VIDEO_SOFTDEC_SWITCH);
-            b->pipeline = launch(video_pipeline_soft(desc, sizeof(desc)));
+            b->pipeline = launch(video_pipeline_soft(desc, sizeof(desc),
+                                                     b->rotation, b->plane_id, b->sw_scale));
         } else {
-            /* ⚠ 这里必须传**读端** vpipe_r：fdsrc 从这个 fd 读字节。
-             * 2026-11-18 踩过一次 —— 误传了写端 vfd，fdsrc 在只写 fd 上 read()
-             * 直接 EBADF，一个字节都不读，管道永远满（真机：queue=26727 恒定、
-             * parsed 恒 0、pushed 却在涨，因为我们的 write 全都成功了）。 */
             b->pipeline = launch(video_pipeline_fmt(desc, sizeof(desc), b->use_fdsrc,
-                                                    b->vpipe_r));
+                                                    b->vpipe_r, b->rotation, b->plane_id, b->sw_scale));
         }
         if (!b->pipeline && b->use_fdsrc) {
-            /* fdsrc 建不起来就把管道收掉、退回 appsrc 再试一次，别让画面直接黑。 */
             CM_LOGW("video: fdsrc pipeline failed, falling back to appsrc");
             if (b->vfd >= 0) { close(b->vfd); b->vfd = -1; }
             if (b->vpipe_r >= 0) { close(b->vpipe_r); b->vpipe_r = -1; }
             b->use_fdsrc = 0;
-            b->pipeline = launch(video_pipeline_fmt(desc, sizeof(desc), 0, -1));
+            b->pipeline = launch(video_pipeline_fmt(desc, sizeof(desc), 0, -1,
+                                                    b->rotation, b->plane_id, b->sw_scale));
+        }
+        if (!b->pipeline && b->plane_id > 0) {
+            CM_LOGW("video: pipeline failed with plane-id=%d, retrying auto plane", b->plane_id);
+            b->plane_id = -1;
+            b->pipeline = launch(video_pipeline_fmt(desc, sizeof(desc), 0, -1,
+                                                    b->rotation, b->plane_id, b->sw_scale));
         }
         if (!b->pipeline) {
             CM_LOGW("mppvideodec pipeline unavailable, trying software h264");
             if (b->vfd >= 0) { close(b->vfd); b->vfd = -1; }
             if (b->vpipe_r >= 0) { close(b->vpipe_r); b->vpipe_r = -1; }
             b->use_fdsrc = 0;
-            b->pipeline = launch(video_pipeline_soft(desc, sizeof(desc)));
+            b->pipeline = launch(video_pipeline_soft(desc, sizeof(desc),
+                                                     b->rotation, b->plane_id, b->sw_scale));
         }
         if (!b->pipeline) { free(b); return NULL; }
         b->sink = gst_bin_get_by_name((GstBin *)b->pipeline, "vsink");
@@ -1522,6 +1552,7 @@ cm_box *cm_box_create(cm_sess *s, int is_video) {
             {
                 GstElement *dec = gst_bin_get_by_name((GstBin *)b->pipeline, "vdec");
                 if (dec) {
+                    apply_vdec_optional_props(dec);
                     GstPad *dp = gst_element_get_static_pad(dec, "src");
                     if (dp) {
                         gst_pad_add_probe(dp, GST_PAD_PROBE_TYPE_BUFFER,
@@ -1635,8 +1666,8 @@ cm_box *cm_box_create(cm_sess *s, int is_video) {
      * 所以再加一条按「条数」的上限，把陈旧帧深度钉在 ~1 秒。 */
     if (b->src) {
         gst_app_src_set_max_bytes(b->src, 2u * 1024u * 1024u);
-        gst_app_src_set_leaky_type(b->src, GST_APP_LEAKY_DOWNSTREAM);
-        gst_app_src_set_max_buffers(b->src, CM_APP_SRC_MAX_BUFFERS);
+        appsrc_set_leaky_compat(b->src, GST_APP_LEAKY_DOWNSTREAM);
+        appsrc_set_max_buffers_compat(b->src, CM_APP_SRC_MAX_BUFFERS);
         gst_app_src_set_stream_type(b->src, GST_APP_STREAM_TYPE_STREAM);
     }
     /* fdsrc 模式下「队列水位」由管道本身承担：写端是非阻塞的，管道满就丢帧
@@ -2136,7 +2167,9 @@ const char *cm_box_desc(cm_box *b) {
     static char vbuf[1024];
     if (!b) return "";
     if (!b->is_video) return audio_pipeline_desc();
-    return video_pipeline_fmt(vbuf, sizeof(vbuf), b->use_fdsrc, b->use_fdsrc ? b->vpipe_r : -1);
+    return video_pipeline_fmt(vbuf, sizeof(vbuf), b->use_fdsrc,
+                              b->use_fdsrc ? b->vpipe_r : -1,
+                              b->rotation, b->plane_id, b->sw_scale);
 }
 
 uint64_t cm_box_pushed(cm_box *b) { return b ? b->pushed : 0; }
@@ -2163,6 +2196,6 @@ uint64_t cm_box_queue_depth(cm_box *b) {
         return 0;
     }
     if (!b || !b->src) return 0;
-    return (uint64_t)gst_app_src_get_current_level_buffers(b->src);
+    return (uint64_t)appsrc_get_level_buffers_compat(b->src);
 }
 uint64_t cm_box_pushed_bytes(cm_box *b) { return b ? b->pushed_bytes : 0; }

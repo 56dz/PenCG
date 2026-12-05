@@ -145,7 +145,7 @@
 import { navTo, navBack, peekParams, requestHome } from '../../services/nav.js';
 import { restoreSession, isLoggedIn, currentSession } from '../../services/auth.js';
 import { applyTicket, stopGame } from '../../services/session.js';
-import { startPlay, stopPlay, setQuality, setPolicy, setRect, mediaState, setEventHandler, setVideoVisible, setInputBusy, requestKeyFrame, requestKeyFrameBurst } from '../../services/media.js';
+import { startPlay, stopPlay, setQuality, setPolicy, setRect, mediaState, setEventHandler, setVideoVisible, setInputBusy, requestKeyFrame, requestKeyFrameBurst, setAppHideHandler, isAppHidden } from '../../services/media.js';
 import { down, move, up, tap, cancel, setInputMode, declarePlatform, keepAlive, mouseMove, mouseDown, mouseUp, sendText, sendKey } from '../../services/input.js';
 import { ImSession } from '../../services/im.js';
 import { initScreen, keepAliveStart, keepAliveStop, getScreenState, screenStateName, isScreenNotOn, KEEP_INTERVAL_MS } from '../../services/screen.js';
@@ -822,7 +822,7 @@ export default {
         }
         return self.beginSession();
       }).then(function () {
-        if (self.stage === 'nologin' || self.dead) return null;
+        if (self.stage === 'nologin' || self.dead || isAppHidden()) return null;
         if (self.gatewayUrl) {
           if (!self.startAt) self.startAt = Date.now();
           return self.notePlay().then(function () {
@@ -848,9 +848,15 @@ export default {
       } catch (e) {
         logWarn('[play] setEventHandler fail');
       }
+      try {
+        setAppHideHandler(function () {
+          self.onAppHide();
+        });
+      } catch (e) {}
       return initScreen().catch(function () {
         return null;
       }).then(function () {
+        if (self.dead || isAppHidden()) return null;
         try {
           keepAliveStart(KEEP_INTERVAL_MS);
         } catch (e) {}
@@ -859,7 +865,7 @@ export default {
     },
     applySeat: function () {
       var self = this;
-      if (self.busy) return Promise.resolve(null);
+      if (self.busy || self.dead || isAppHidden()) return Promise.resolve(null);
       self.busy = true;
       self.stage = 'ticket';
       self.errText = '';
@@ -881,10 +887,10 @@ export default {
         quality: self.quality,
         size: { w: sw, h: sh }
       }).then(function (r) {
-        if (self.dead) {
-          // 页面已被销毁但票据刚回来：立刻释放，避免机位/排队位泄漏
-          if (r && r.gatewayUrl) {
-            logWarn('[play] 页面已销毁但拿到机位，立即释放');
+        if (self.dead || isAppHidden()) {
+          // 页面已被销毁或 App 已真退后台，票据刚回来：立刻释放，避免机位/排队位泄漏
+          if (r && (r.gatewayUrl || r.queued)) {
+            logWarn('[play] 页面已销毁或退后台但拿到机位/排队位，立即释放');
             try {
               var sp = stopGame(self.code);
               if (sp && sp.catch) sp.catch(function () {});
@@ -901,7 +907,7 @@ export default {
           try {
             keepAliveStop();
           } catch (e) {}
-          navTo('queue', { gameCode: self.code, name: self.name, icon: self.icon, expires: r.expires || 0 });
+          navTo('queue', { gameCode: self.code, name: self.name, icon: self.icon, gameType: self.gameType, expires: r.expires || 0 });
           return null;
         }
         self.gatewayUrl = (r && r.gatewayUrl) || '';
@@ -911,6 +917,7 @@ export default {
         self.detectBluray(r);
         if (!self.startAt) self.startAt = Date.now();
         return self.notePlay().then(function () {
+          if (self.dead || isAppHidden()) return null;
           self.stage = 'connecting';
           return self.connect();
         });
@@ -924,6 +931,7 @@ export default {
     },
     connect: function () {
       var self = this;
+      if (self.dead || isAppHidden()) return Promise.resolve(null);
       if (!self.gatewayUrl) {
         self.fail('没有拿到网关地址，请重新申请机位', 0);
         return Promise.resolve(null);
@@ -940,12 +948,18 @@ export default {
         gatewayUrl: self.gatewayUrl,
         headers: ''
       }).then(function () {
-        if (self.dead) {
-          logWarn('[play] 页面已销毁但 ws 已建立，立即停止');
+        if (self.dead || isAppHidden()) {
+          logWarn('[play] 页面已销毁或退后台但 ws 已建立，立即停止');
           try {
             var zp = stopPlay();
             if (zp && zp.catch) zp.catch(function () {});
           } catch (e) {}
+          if (isAppHidden() && self.code) {
+            try {
+              var gq = stopGame(self.code);
+              if (gq && gq.catch) gq.catch(function () {});
+            } catch (e) {}
+          }
           return null;
         }
         self.stage = 'waiting';
@@ -953,6 +967,7 @@ export default {
         logInfo('[play] startPlay ok');
         return null;
       }).catch(function (e) {
+        if (self.dead || isAppHidden()) return null;
         self.fail('连接游戏网关失败：' + clip((e && e.message) || e, 30), 0);
         return null;
       });
@@ -1321,7 +1336,7 @@ export default {
       this.qualityHint = text;
       var self = this;
       setTimeout(function () {
-        if (self.qualityHint === text) self.qualityHint = '';
+        if (!self.dead && self.qualityHint === text) self.qualityHint = '';
       }, 2600);
     },
     askExit: function () {
@@ -1336,7 +1351,7 @@ export default {
     },
     onReconnect: function () {
       var self = this;
-      if (!self.canReconnect) return Promise.resolve(null);
+      if (self.dead || isAppHidden() || !self.canReconnect) return Promise.resolve(null);
       self.busy = true;
       self.errText = '';
       self.errCode = 0;
@@ -1345,7 +1360,7 @@ export default {
       return stopPlay().catch(function () {
         return null;
       }).then(function () {
-        if (!self.gatewayUrl) return null;
+        if (self.dead || isAppHidden() || !self.gatewayUrl) return null;
         self.stage = 'connecting';
         self.connectAt = Date.now();
         return startPlay({
@@ -1355,6 +1370,19 @@ export default {
           gatewayUrl: self.gatewayUrl,
           headers: ''
         }).then(function () {
+          if (self.dead || isAppHidden()) {
+            try {
+              var zp = stopPlay();
+              if (zp && zp.catch) zp.catch(function () {});
+            } catch (e) {}
+            if (isAppHidden() && self.code) {
+              try {
+                var gq = stopGame(self.code);
+                if (gq && gq.catch) gq.catch(function () {});
+              } catch (e) {}
+            }
+            return true;
+          }
           self.stage = 'waiting';
           self.tip = '已重新连接网关，等待画面…';
           logInfo('[play] reconnect ok（复用旧网关）');
@@ -1366,16 +1394,19 @@ export default {
         });
       }).then(function (ok) {
         self.busy = false;
-        if (ok) return null;
+        if (ok || self.dead || isAppHidden()) return null;
         return self.applySeat();
       });
     },
     onReapply: function () {
       var self = this;
-      if (!self.canReapply) return Promise.resolve(null);
+      if (self.dead || isAppHidden() || !self.canReapply) return Promise.resolve(null);
+      self.busy = true;
       return stopPlay().catch(function () {
         return null;
       }).then(function () {
+        self.busy = false;
+        if (self.dead || isAppHidden()) return null;
         self.gatewayUrl = '';
         return self.applySeat();
       });
@@ -1407,6 +1438,8 @@ export default {
       var self = this;
       self.selfClosedBy = 'fail';
       self.stallReset();
+      self.clearTimers();
+      self.busy = false;
       self.errText = msg || '发生未知错误';
       self.errCode = Number(code) || 0;
       self.stage = 'fail';
@@ -1517,9 +1550,15 @@ export default {
     },
     tick: function () {
       if (this.dead) return;
+      var s = this.stage;
+      if (isAppHidden()) {
+        if (s === 'live' || s === 'waiting' || s === 'connecting' || s === 'ticket') {
+          this.onAppHide();
+        }
+        return;
+      }
       var now = Date.now();
       this.clock = now;
-      var s = this.stage;
       if (s === 'live' || s === 'waiting' || s === 'connecting' || s === 'lost') this.dots = '';
       else this.dots = '...'.slice(0, Math.floor(now / 400) % 4);
       try {
@@ -1570,6 +1609,7 @@ export default {
             down(1, 1, 0, this.vw || VW, this.vh || VH);
             var _selfTap = this;
             setTimeout(function () {
+              if (_selfTap.dead) return;
               try { _selfTap.up2(); } catch (e) {}
             }, 120);
             logWarn('[play] autotap: 注入微动触摸（第 ' +
@@ -2217,9 +2257,47 @@ export default {
         if (r && r.catch) r.catch(function () {});
       } catch (e) {}
     },
+    /* app.js 判定「真退后台」并停流后同步调过来：
+       真机上页面级 onHide/onUnload 经常不触发，若不清掉 500ms tick()/checkStall() 和保活，
+       8s 后 STALLGUARD 会在后台重新 startPlay() 拉起 cgmedia 并把 KMS 平面覆盖到桌面。 */
+    onAppHide: function () {
+      var self = this;
+      if (self.dead) return;
+      var s = self.stage;
+      logWarn('[play] onAppHide 同步清场 stage=' + s + ' viz=' + (self.vizOn ? 1 : 0));
+      self.clearHideGrace();
+      self.clearTimers();
+      self.stallReset();
+      self.hiddenSince = 0;
+      self.selfClosedBy = 'appOnHide';
+      try {
+        keepAliveStop();
+      } catch (e) {}
+      try {
+        setVideoVisible(false);
+      } catch (e) {}
+      try {
+        var p = stopPlay();
+        if (p && p.catch) p.catch(function () {});
+      } catch (e) {}
+      self.busy = false;
+      self.vizOn = false;
+      self.tip = '';
+      if (s === 'live' || s === 'waiting' || s === 'connecting' || s === 'ticket') {
+        self.stage = 'end';
+        self.errText = '已切到后台，本局已结束并释放机位';
+      }
+      try {
+        var r = self.accumulate();
+        if (r && r.catch) r.catch(function () {});
+      } catch (e) {}
+    },
     cleanup: function () {
       if (this.dead) return;
       this.dead = true;
+      try {
+        setAppHideHandler(null);
+      } catch (e) {}
       /* STALLGUARD：先把 L1 的复查定时器清掉 —— dead 之后它还会 fire 一次，
          虽然 checkStall 开头有 dead 守卫，但清干净比依赖守卫更可靠。 */
       this.stallReset();
@@ -2378,6 +2456,7 @@ export default {
       this.hideVideoPlane();
       logInfo('[play] 切换到系统键盘 → 隐藏视频平面');
       setTimeout(function () {
+        if (self.dead) return;
         self.askRemoteText();
       }, 250);
     },
@@ -2496,11 +2575,13 @@ export default {
       try {
         mouseMove(vx, vy, self.vw || VW, self.vh || VH, 0);
       } catch (e) {}
-      self.setTimeout(function () {
+      setTimeout(function () {
+        if (self.dead) return;
         try {
           mouseDown(vx, vy, self.vw || VW, self.vh || VH, 0, 0);
         } catch (e) {}
-        self.setTimeout(function () {
+        setTimeout(function () {
+          if (self.dead) return;
           try {
             mouseUp(vx, vy, self.vw || VW, self.vh || VH, 0, 0);
           } catch (e) {}
@@ -2556,7 +2637,9 @@ export default {
     onTE: function (e) {
       var ts = (e && e.changedTouches) || [];
       if (this.gameType === 'pc') {
-        for (var j = 0; j < ts.length; j++) this.pcClick(ts[j], Date.now() - (this.pcDownAt || 0));
+        var dt = this.pcDownAt ? (Date.now() - this.pcDownAt) : 0;
+        this.pcDownAt = 0;
+        for (var j = 0; j < ts.length; j++) this.pcClick(ts[j], dt);
         return;
       }
       for (var i = 0; i < ts.length; i++) {
@@ -2580,6 +2663,10 @@ export default {
     },
     touchDown: function (t) {
       if (!t) return;
+      if (this.gameType === 'pc') {
+        this.pcDownAt = Date.now();
+        return;
+      }
       var key = String(t.identifier === undefined ? '0' : t.identifier);
       if (!this.touchIds) this.touchIds = {};
       if (this.touchCount === undefined) this.touchCount = 0;

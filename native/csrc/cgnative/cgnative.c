@@ -34,6 +34,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1350,17 +1351,38 @@ static int ws_build_frame(int opcode, const unsigned char *payload, size_t len,
     return 0;
 }
 
-/* 从 SSL 精确读 n 字节；返回 0 成功，-1 失败/断开 */
+/* 从 SSL 精确读 n 字节；返回 0 成功，-1 失败/断开/关闭/超时 */
 static int ws_read_exact(struct ws_conn *w, unsigned char *dst, size_t n) {
     size_t off = 0;
+    struct timespec ts0, ts1;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
     while (off < n) {
-        int r = SSL_read(w->ssl, dst + off, (int)(n - off));
+        int r, want_close;
+        pthread_mutex_lock(&w->mu);
+        want_close = w->wantClose;
+        pthread_mutex_unlock(&w->mu);
+        if (want_close) return -1;
+
+        r = SSL_read(w->ssl, dst + off, (int)(n - off));
         if (r <= 0) {
             int e = SSL_get_error(w->ssl, r);
-            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) continue;
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                long elapsed_ms;
+                struct pollfd pfd;
+                clock_gettime(CLOCK_MONOTONIC, &ts1);
+                elapsed_ms = (long)(ts1.tv_sec - ts0.tv_sec) * 1000L +
+                             (long)(ts1.tv_nsec - ts0.tv_nsec) / 1000000L;
+                if (elapsed_ms >= 6000L) return -1;
+                pfd.fd = w->fd;
+                pfd.events = (e == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN;
+                pfd.revents = 0;
+                (void)poll(&pfd, 1, 100);
+                continue;
+            }
             return -1;
         }
         off += (size_t)r;
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
     }
     return 0;
 }
@@ -2853,8 +2875,11 @@ static int img_ffmpeg_to_png(const char *src, const char *dst) {
             dup2(devnull, 2);
             if (devnull > 2) close(devnull);
         }
-        execl("/usr/bin/ffmpeg", "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-              "-nostdin", "-i", src, "-vf", vf, "-frames:v", "1", dst, (char *)NULL);
+        {
+            const char *ff = access("/usr/bin/ffmpeg", X_OK) == 0 ? "/usr/bin/ffmpeg" : "/bin/ffmpeg";
+            execl(ff, "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                  "-nostdin", "-i", src, "-vf", vf, "-frames:v", "1", dst, (char *)NULL);
+        }
         _exit(127);
     }
     /* 设备上的宿主进程把 SIGCHLD 设成了 SIG_IGN（/proc/<pid>/status 的
@@ -3088,7 +3113,10 @@ static JSValue js_install_amr(JSContext *ctx, JSValueConst this_val, int argc, J
             dup2(dn, STDIN_FILENO);
             if (dn > 2) close(dn);
         }
-        execl(INSTALL_CMD, "miniapp_cli", "install", path, (char *)NULL);
+        {
+            const char *cli = access(INSTALL_CMD, X_OK) == 0 ? INSTALL_CMD : "/usr/bin/miniapp_cli";
+            execl(cli, "miniapp_cli", "install", path, (char *)NULL);
+        }
         _exit(127);
     }
     close(pipefd[1]);
@@ -3161,6 +3189,109 @@ static JSValue js_install_amr(JSContext *ctx, JSValueConst this_val, int argc, J
     return res;
 }
 
+/* ---------------- 多机型硬件探测（只读） ----------------
+ * 读 /etc/miniapp/resources/cfg.json 与设备树/版本文件，给 JS 侧
+ * device_profile.js 提供真实硬件视口与板型信息（$falcon.env 恒报 800x480）。 */
+static void di_read_line(const char *path, char *out, size_t cap) {
+    FILE *fp;
+    size_t n;
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    fp = fopen(path, "rb");
+    if (!fp) return;
+    n = fread(out, 1, cap - 1, fp);
+    fclose(fp);
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
+                     out[n - 1] == '\0' || out[n - 1] == ' ' || out[n - 1] == '\t')) {
+        out[--n] = '\0';
+    }
+}
+
+static int di_json_int_in(const char *src, const char *key, int fallback) {
+    char pat[64];
+    const char *p;
+    if (!src || !key) return fallback;
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    p = strstr(src, pat);
+    if (!p) return fallback;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\r' || *p == '\n') p++;
+    if (*p == '-' || (*p >= '0' && *p <= '9')) return atoi(p);
+    return fallback;
+}
+
+static JSValue js_device_info(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv) {
+    char cfg[4096];
+    char model[256];
+    char hostname[128];
+    char ver_raw[512];
+    char ver[64];
+    struct utsname u;
+    const char *scr;
+    int width = 0, height = 0, xoffset = 0, yoffset = 0, direction = -1;
+    int has_gst = 0, has_mpp = 0;
+    JSValue res;
+    (void)this_val; (void)argc; (void)argv;
+
+    cfg[0] = '\0';
+    {
+        FILE *fp = fopen("/etc/miniapp/resources/cfg.json", "rb");
+        if (fp) {
+            size_t n = fread(cfg, 1, sizeof(cfg) - 1, fp);
+            fclose(fp);
+            cfg[n] = '\0';
+        }
+    }
+    scr = strstr(cfg, "\"screen\"");
+    if (!scr) scr = cfg;
+    if (cfg[0]) {
+        width = di_json_int_in(scr, "width", 0);
+        height = di_json_int_in(scr, "height", 0);
+        xoffset = di_json_int_in(scr, "xoffset", 0);
+        yoffset = di_json_int_in(scr, "yoffset", 0);
+        direction = di_json_int_in(scr, "direction", -1);
+    }
+
+    di_read_line("/proc/device-tree/model", model, sizeof(model));
+    di_read_line("/etc/hostname", hostname, sizeof(hostname));
+    di_read_line("/Version", ver_raw, sizeof(ver_raw));
+    ver[0] = '\0';
+    {
+        const char *vp = strstr(ver_raw, "Version:");
+        if (vp) {
+            size_t i = 0;
+            vp += 8;
+            while (*vp == ' ' || *vp == '\t') vp++;
+            while (*vp && *vp != '\r' && *vp != '\n' && i + 1 < sizeof(ver)) {
+                ver[i++] = *vp++;
+            }
+            ver[i] = '\0';
+        }
+    }
+
+    memset(&u, 0, sizeof(u));
+    (void)uname(&u);
+    has_gst = (access("/usr/lib/libgstreamer-1.0.so.0", R_OK) == 0) ? 1 : 0;
+    has_mpp = (access("/usr/lib/gstreamer-1.0/libgstrockchipmpp.so", R_OK) == 0) ? 1 : 0;
+
+    res = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, res, "ok", JS_NewBool(ctx, (width > 0 && height > 0) ? 1 : 0));
+    JS_SetPropertyStr(ctx, res, "width", JS_NewInt32(ctx, width));
+    JS_SetPropertyStr(ctx, res, "height", JS_NewInt32(ctx, height));
+    JS_SetPropertyStr(ctx, res, "xoffset", JS_NewInt32(ctx, xoffset));
+    JS_SetPropertyStr(ctx, res, "yoffset", JS_NewInt32(ctx, yoffset));
+    JS_SetPropertyStr(ctx, res, "direction", JS_NewInt32(ctx, direction));
+    JS_SetPropertyStr(ctx, res, "model", JS_NewString(ctx, model));
+    JS_SetPropertyStr(ctx, res, "hostname", JS_NewString(ctx, hostname));
+    JS_SetPropertyStr(ctx, res, "version", JS_NewString(ctx, ver));
+    JS_SetPropertyStr(ctx, res, "arch", JS_NewString(ctx, u.machine));
+    JS_SetPropertyStr(ctx, res, "hasGst", JS_NewBool(ctx, has_gst));
+    JS_SetPropertyStr(ctx, res, "hasMpp", JS_NewBool(ctx, has_mpp));
+    return res;
+}
+
 /* ---------------- 模块定义 ---------------- */
 #define CG_EXPORTS(F) \
     F("postSync",     js_post_sync,      4) \
@@ -3188,7 +3319,8 @@ static JSValue js_install_amr(JSContext *ctx, JSValueConst this_val, int argc, J
     F("wsLastFrame",  js_ws_last_frame,  1) \
     F("imgScan",      js_img_scan,       1) \
     F("imgConv",      js_img_conv,       1) \
-    F("installAmr",   js_install_amr,    1)
+    F("installAmr",   js_install_amr,    1) \
+    F("deviceInfo",   js_device_info,    0)
 
 static int cgnative_module_init(JSContext *ctx, JSModuleDef *m) {
     JSValue def = JS_NewObject(ctx);

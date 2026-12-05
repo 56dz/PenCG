@@ -56,7 +56,10 @@
      <div class="mb-inner">
       <div class="mb-row">
         <div class="mb-ucard">
-          <div class="mb-avatar"><text class="mb-avatar-text">{{ initial }}</text></div>
+          <div class="mb-avatar">
+            <image v-if="avatarUrl" class="mb-avatar-img" :src="avatarUrl" :width="50" :height="50"></image>
+            <text v-else class="mb-avatar-text">{{ initial }}</text>
+          </div>
           <div class="mb-uinfo">
             <div class="mb-uname-row">
               <div class="mb-unick-wrap"><text class="mb-unick">{{ nickname }}</text></div>
@@ -126,10 +129,10 @@
 <script>
 import sponsorImg from '../assets/sponsor.png';
 import { restoreSession, currentSession, logout, updateProfile, sessionVersionAsync } from '../services/auth.js';
-import { v2Get } from '../services/cg.js';
+import { v1, v2Get } from '../services/cg.js';
 import { listPlays, clearPlays } from '../services/history.js';
 import { loadSettings, saveSettings } from '../services/settings.js';
-import { loadGameDetail } from '../services/catalog.js';
+import { loadGameDetail, fixWebpIcons } from '../services/catalog.js';
 import { navTo } from '../services/nav.js';
 import { APP_VERSION } from '../services/version.js';
 import { imgUrl } from '../services/img.js';
@@ -170,6 +173,7 @@ export default {
       errText: '',
       session: null,
       user: null,
+      avatarUrl: '',
       plays: [],
       settings: null,
       headSub: '未登录',
@@ -239,26 +243,40 @@ export default {
       return u.vip || s.vip || null;
     },
     isVip() {
-      // 权威字段是账号顶层布尔 is_vip（users/@me 实测 true，cg.js 已透传）。
-      // vip 对象里只有 end_time，没有 level/expire_time/is_vip，所以按顺序兜底。
+      // 先校验 vip.end_time 是否已过期（服务端 users/@me 有时在过期后仍返回 is_vip=true），
+      // 优先用 vip.current_time 对齐服务端时钟，避免本机时钟偏差。
       const u = this.user || {};
       const s = this.session || {};
-      if (u.is_vip === true || s.is_vip === true || s.isVip === true) return true;
       const v = this.vipObj;
+      if (v && typeof v === 'object') {
+        const end = Number(v.end_time || 0);
+        if (end > 0) {
+          const nowSec = Number(v.current_time || 0) > 0
+            ? Number(v.current_time)
+            : Math.floor(Date.now() / 1000);
+          return end > nowSec;
+        }
+      }
+      if (this.user && typeof u.is_vip === 'boolean') return u.is_vip;
+      if (s.is_vip === true || s.isVip === true) return true;
       if (!v) return false;
       if (typeof v === 'boolean') return v;
       if (typeof v === 'number') return v > 0;
-      const end = Number(v.end_time || 0);
-      if (end > 0) return end * 1000 > Date.now();
       if (v.level || v.vip_level) return Number(v.level || v.vip_level) > 0;
       if (v.expire_time || v.expires) return true;
       return v.is_vip === true;
     },
     vipName() {
-      if (!this.isVip) return '普通用户';
       const v = this.vipObj || {};
       const end = Number(v.end_time || 0);
-      if (end > 0 && end * 1000 > Date.now()) {
+      const nowSec = Number(v.current_time || 0) > 0
+        ? Number(v.current_time)
+        : Math.floor(Date.now() / 1000);
+      if (!this.isVip) {
+        if (end > 0 && end <= nowSec) return '普通用户 · 会员已过期';
+        return '普通用户';
+      }
+      if (end > 0 && end > nowSec) {
         const md = monthDay(end * 1000);
         return md ? 'VIP 会员 · ' + md + '到期' : 'VIP 会员';
       }
@@ -570,6 +588,11 @@ export default {
       const s = currentSession();
       this.session = s;
       this.logged = !!(s && s.token);
+      if (!this.logged) {
+        this.avatarUrl = '';
+      } else if (s && s.avatar && !this.avatarUrl) {
+        this.avatarUrl = imgUrl(s.avatar);
+      }
       this.headSub = this.logged ? '已登录 · ' + clip(s.nickname || '云游戏玩家', 16) : '未登录';
       try {
         const list = await listPlays();
@@ -613,6 +636,20 @@ export default {
         this.iconFixLock = false;
       }
     },
+    async syncAvatar(rawUrl) {
+      const normalized = imgUrl(rawUrl || '');
+      if (!normalized) {
+        this.avatarUrl = '';
+        return;
+      }
+      const box = { avatar: normalized };
+      try {
+        await fixWebpIcons([box], ['avatar']);
+      } catch (e) {
+        /* 保持 normalized */
+      }
+      this.avatarUrl = box.avatar || normalized;
+    },
     async refreshProfile() {
       // 未登录时点「刷新资料」不应该把人拽去登录页（这只是一个刷新按钮），
       // 只提示一下；真正的登录入口是下面那个大按钮。
@@ -626,10 +663,23 @@ export default {
       try {
         const u = await v2Get('api/v2/users/@me');
         if (u && typeof u === 'object') {
+          const uid = String(u.user_id || u.userId || this.userId || '');
+          let rawAvatar = String(u.avatar || '');
+          // 实测 api/v2/users/@me 不返回 avatar 字段，需从公开资料接口 api/v1/users/{id} 补齐
+          if (!rawAvatar && uid) {
+            try {
+              const pub = await v1('api/v1/users/' + encodeURIComponent(uid));
+              if (pub && pub.avatar) rawAvatar = String(pub.avatar);
+            } catch (ePub) {
+              logWarn('[mine] v1 user avatar fail ' + ((ePub && ePub.message) || ePub));
+            }
+          }
+          if (rawAvatar) u.avatar = rawAvatar;
           this.user = u;
           await updateProfile(u);
+          await this.syncAvatar(rawAvatar);
           this.showToast('资料已更新');
-          logInfo('[mine] @me ok free=' + u.free_time_left + ' vip=' + u.is_vip);
+          logInfo('[mine] @me ok free=' + u.free_time_left + ' vip=' + u.is_vip + ' end=' + ((u.vip && u.vip.end_time) || 0) + ' cur=' + ((u.vip && u.vip.current_time) || 0) + ' avatar=' + (rawAvatar ? 1 : 0));
         }
       } catch (e) {
         const st = (e && e.status) || 0;
@@ -898,6 +948,13 @@ export default {
   background-color: @accent;
   justify-content: center;
   align-items: center;
+  overflow: hidden;
+}
+
+.mb-avatar-img {
+  width: 5.2084vw;
+  height: 5.2084vw;
+  border-radius: 2.6042vw;
 }
 
 .mb-avatar-text {

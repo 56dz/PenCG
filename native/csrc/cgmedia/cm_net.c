@@ -47,6 +47,17 @@ int cm_udp_open(cm_sess *s) {
     fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 
+    /* 放大 UDP 接收缓冲到 2MB：避免大 IDR / 切 3D 场景突发几十个包时内核 208KB 默认缓冲溢出 */
+    {
+        int rcvbuf = 2 * 1024 * 1024;
+#ifdef SO_RCVBUFFORCE
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) != 0)
+#endif
+        {
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        }
+    }
+
     /* 对端地址：先把解析好的固定目标填上（gateway host candidate 是固定 IP:port） */
     memset(&s->peer, 0, sizeof(s->peer));
     s->peer.sin_family = AF_INET;

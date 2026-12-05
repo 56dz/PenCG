@@ -4,7 +4,8 @@
          falcon 运行时 position:absolute 不可靠、全仓没有一个 z-index 能用
          （base.less 文件头铁律），所以靠 updOn 把正常视图整体不渲染 ——
          零定位依赖，也就不会出现「弹窗和列表叠在一起」。 -->
-    <update-dialog v-if="updOn"></update-dialog>
+    <disclaimer-dialog v-if="disclaimerOn"></disclaimer-dialog>
+    <update-dialog v-else-if="updOn"></update-dialog>
     <!-- 正常视图整体包一层：让「整页替换」只改这一处 v-else，
          不必给下面每个顶层子节点各加一个 !updOn（漏一个就会和弹窗叠加）。 -->
     <div v-else class="ih-page-body">
@@ -104,7 +105,7 @@
               <div v-for="g in m.games" :key="m.id + '_' + g.code" class="gcard" @click="openGame(g)">
                 <div class="gcard-icon-wrap"><image class="gcard-icon" :src="g.icon" :width="56" :height="56"></image></div>
                 <div class="gcard-line"><text class="gcard-name">{{ g.sName }}</text></div>
-                <div class="gcard-line"><text class="gcard-btn">秒玩</text></div>
+                <div class="gcard-line"><text class="gcard-btn">{{ g.isReservation ? '未上线' : '秒玩' }}</text></div>
               </div>
             </div>
           </scroller>
@@ -155,7 +156,9 @@ import logoImg from '../../assets/logo.png';
 import sponsorImg from '../../assets/sponsor.png';
 import MineBody from '../../components/mine-body.vue';
 import UpdateDialog from '../../components/update-dialog.vue';
+import DisclaimerDialog from '../../components/disclaimer-dialog.vue';
 import { bindView, unbindView, autoCheckUpdate as runAutoCheck } from '../../services/upd-view.js';
+import { bindDisclaimer, unbindDisclaimer, checkDisclaimerNeeded } from '../../services/disclaimer.js';
 import { DEV_AUTOSTART, DEV_LOGOUT, DEV_UPD_PROBE } from '../../dev-autostart.js';
 import {
   installAmr,
@@ -178,7 +181,7 @@ const TABS = [
 const SWIPE_ORDER = ['recommend', 'mobile', 'pc', 'free'];
 
 export default {
-  components: { MineBody, UpdateDialog },
+  components: { MineBody, UpdateDialog, DisclaimerDialog },
   data() {
     return {
       tabs: TABS,
@@ -225,7 +228,9 @@ export default {
        * mine-body 组件，而自动检测发生在本页 boot() 里（那时「我的」可能还没渲染），
        * 两边必须共享同一份状态，所以用模块级状态 + 回调，不用 props/$emit
        * （本运行时全仓没有一处 props/$emit，也没有跨页事件总线）。 */
-      updOn: false
+      updOn: false,
+      disclaimerOn: false,
+      autoCheckDeferred: false
     };
   },
   mounted() {
@@ -233,14 +238,25 @@ export default {
     this._onUpdView = function (v) {
       self.updOn = !!(v && v.visible);
     };
+    this._onDisclaimer = function (vis) {
+      const wasOn = self.disclaimerOn;
+      self.disclaimerOn = !!vis;
+      if (wasOn && !self.disclaimerOn && self.autoCheckDeferred) {
+        self.autoCheckDeferred = false;
+        runAutoCheck();
+      }
+    };
     bindView(this._onUpdView);
+    bindDisclaimer(this._onDisclaimer);
     this.boot();
     this.startSeqWatch();
   },
   beforeDestroy() {
     this.stopSeqWatch();
     if (this._onUpdView) unbindView(this._onUpdView);
+    if (this._onDisclaimer) unbindDisclaimer(this._onDisclaimer);
     this._onUpdView = null;
+    this._onDisclaimer = null;
   },
   /* 用户反馈 2 的另一半：登录成功后是 navBack() 回到本页的（不是重新
    * navTo 一个 mine 页），而 navBack 没法带参数，所以登录页先用
@@ -436,6 +452,11 @@ export default {
     },
     async boot() {
       try {
+        await checkDisclaimerNeeded();
+      } catch (e) {
+        /* ignore */
+      }
+      try {
         // 右上角用户名已移除，这里仍恢复会话，避免影响后续详情/队列页的登录态
         await restoreSession();
       } catch (e) {
@@ -458,7 +479,11 @@ export default {
       /* 自动检查更新放在最后：首屏已经渲染完，网络差的机器最多只是弹窗晚一点，
        * 不会白屏等它。autoCheckUpdate 内部整体 try/catch 且永不 reject，
        * 静默失败（连日志都是 W 级），用户不点「检查更新」时完全无感。 */
-      runAutoCheck();
+      if (this.disclaimerOn) {
+        this.autoCheckDeferred = true;
+      } else {
+        runAutoCheck();
+      }
       this.devUpdProbe();
     },
     /* ★ 仅取证用（见 src/dev-autostart.js 的 DEV_UPD_PROBE 说明）：
@@ -1182,7 +1207,9 @@ export default {
 
 .ih-tab {
   width: 6.6667vw;
-  height: 11.6542vh;
+  flex-grow: 1;
+  flex-shrink: 1;
+  flex-basis: 0%;
   margin-top: 1.1279vh;
   border-radius: 0.8334vw;
   justify-content: center;

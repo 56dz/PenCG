@@ -32,8 +32,12 @@ int cm_cfg_parse(cm_cfg *cfg, const char *json) {
     /* 面板换算默认值 = X6 Pro 真机实测，见 cm_session.h 的字段注释。
      * 保持与旧版 #define 完全一致，保证不下发这三个字段的客户端行为不变。 */
     cfg->panel_x_offset = 107;
+    cfg->panel_y_offset = 0;
     cfg->panel_h = 960;
     cfg->panel_w = 266;
+    cfg->rotation = 270;
+    cfg->plane_id = 76;
+    cfg->sw_scale = 0;
     cfg->log_level = 3;
     cfg->audio_enabled = 1;
     snprintf(cfg->codec, sizeof(cfg->codec), "h264");
@@ -70,11 +74,20 @@ int cm_cfg_parse(cm_cfg *cfg, const char *json) {
     /* 面板换算参数：来自 JS 的 device_profile.canvasGeom()。
      * panelH 的下限用 1（而不是某个具体分辨率）—— 认不出机型时不传，走默认。 */
     cfg->panel_x_offset = cm_json_get_int(json, "panelXOffset", cfg->panel_x_offset);
+    cfg->panel_y_offset = cm_json_get_int(json, "panelYOffset", cfg->panel_y_offset);
     cfg->panel_h = cm_json_get_int(json, "panelH", cfg->panel_h);
     cfg->panel_w = cm_json_get_int(json, "panelW", cfg->panel_w);
+    cfg->rotation = cm_json_get_int(json, "rotation", cfg->rotation);
+    cfg->plane_id = cm_json_get_int(json, "planeId", cfg->plane_id);
+    cfg->sw_scale = cm_json_get_int(json, "swScale", cfg->sw_scale) ? 1 : 0;
     if (cfg->panel_x_offset < 0) cfg->panel_x_offset = 0;
+    if (cfg->panel_y_offset < 0) cfg->panel_y_offset = 0;
     if (cfg->panel_h < 1) cfg->panel_h = 960;
     if (cfg->panel_w < 1) cfg->panel_w = 266;
+    if (cfg->rotation != 0 && cfg->rotation != 90 &&
+        cfg->rotation != 180 && cfg->rotation != 270) {
+        cfg->rotation = 270;
+    }
 
     v = cm_json_get_int(json, "videoSsrc", 0);
     cfg->video_ssrc = (uint32_t)v;

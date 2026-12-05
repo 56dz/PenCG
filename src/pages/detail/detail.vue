@@ -68,9 +68,11 @@
           </div>
 
           <div class="actions">
-            <div class="btn btn-main" @click="startPlay"><text class="btn-text btn-text-on">开始游戏</text></div>
-            <div class="btn" @click="addHistory"><text class="btn-text">加入历史</text></div>
-            <text v-if="actHint" class="act-hint">{{ actHint }}</text>
+            <div v-if="upcoming" class="btn btn-disabled"><text class="btn-text">暂未上线</text></div>
+            <text v-if="upcoming" class="act-hint">尚未上线，暂不支持云玩</text>
+            <div v-if="!upcoming" class="btn btn-main" @click="startPlay"><text class="btn-text btn-text-on">开始游戏</text></div>
+            <div v-if="!upcoming" class="btn" @click="addHistory"><text class="btn-text">加入历史</text></div>
+            <text v-if="!upcoming && actHint" class="act-hint">{{ actHint }}</text>
           </div>
 
           <div v-if="histText" class="hist-line">
@@ -151,6 +153,7 @@ export default {
       qualityList: QUALITIES.map((id) => ({ id, label: QUALITY_LABEL[id] || id })),
       actHint: '',
       histText: '',
+      upcoming: false,
       fallback: false
     };
   },
@@ -295,6 +298,13 @@ export default {
       this.coinText = g.coinsPerMinute ? String(g.coinsPerMinute) : '免费';
       this.freeText = g.freeDaily ? Math.round(g.freeDaily / 60) + ' 分钟' : '无';
       this.regionText = (g.regions || []).length ? String(g.regions.length) : '-';
+      const rawResStatus = (r.raw && r.raw.reservation_status) || g.reservationStatus || '';
+      const noRegions = !(g.regions && g.regions.length);
+      this.upcoming = Boolean(
+        g.isReservation ||
+        rawResStatus === 'under-reservation' ||
+        (rawResStatus && rawResStatus !== 'none' && noRegions)
+      );
       const text = this.rawDesc(r.raw) || g.desc || '';
       let lines = this.buildDesc(text);
       if (!lines.length) {
@@ -365,9 +375,13 @@ export default {
       if (use.length) parts.push('游戏标签：' + use.join('、') + '。');
       const n = (g.regions || []).length;
       if (n) parts.push('当前有 ' + n + ' 个可用区在线，选一个区服即可开始云端畅玩。');
-      const fee = g.coinsPerMinute ? '每分钟消耗 ' + g.coinsPerMinute + ' 云币' : '当前限时免费';
-      const daily = g.freeDaily ? '，每天赠送 ' + Math.round(g.freeDaily / 60) + ' 分钟免费时长' : '';
-      parts.push(fee + daily + '。无需下载安装，云端直接开玩。');
+      if (this.upcoming) {
+        parts.push('该游戏尚未上线，暂不支持云端开玩，敬请期待。');
+      } else {
+        const fee = g.coinsPerMinute ? '每分钟消耗 ' + g.coinsPerMinute + ' 云币' : '当前限时免费';
+        const daily = g.freeDaily ? '，每天赠送 ' + Math.round(g.freeDaily / 60) + ' 分钟免费时长' : '';
+        parts.push(fee + daily + '。无需下载安装，云端直接开玩。');
+      }
       return parts.join('\n');
     },
     // <text> 内容不能换行 → 先把整段切成定长行数组
@@ -424,7 +438,7 @@ export default {
       }
     },
     startPlay() {
-      if (!this.game || !this.game.code) return;
+      if (this.upcoming || !this.game || !this.game.code) return;
       // gameType 必须透传：play 页据此决定 tickets 的 width/height（端游 1920x1080）
       // 并交给 session 查该游戏自己的 region 列表。漏传会让端游走手游尺寸 + 手游 region，
       // 服务端回 1288（菜单很具误导性：「请重新测速」）。
@@ -436,7 +450,7 @@ export default {
       });
     },
     async addHistory() {
-      if (!this.game || !this.game.code) return;
+      if (this.upcoming || !this.game || !this.game.code) return;
       try {
         await recordPlay({ code: this.game.code, name: this.game.name, icon: this.game.icon });
         this.actHint = '已加入游玩历史';
@@ -641,6 +655,11 @@ export default {
 
 .btn {
   margin-right: 1.0417vw;
+}
+
+.btn-disabled {
+  background-color: @ctrl-background;
+  opacity: 0.65;
 }
 
 .hist-line {

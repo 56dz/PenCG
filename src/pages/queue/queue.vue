@@ -91,6 +91,7 @@ export default {
       code: '',
       name: '',
       icon: '',
+      gameType: 'mobile',
       expires: 0,
       startAt: 0,
       clock: 0,
@@ -198,6 +199,7 @@ export default {
       self.code = p.gameCode || p.code || '';
       self.name = p.name || self.code || '云游戏';
       self.icon = p.icon || '';
+      self.gameType = p.gameType === 'pc' ? 'pc' : 'mobile';
       self.startAt = Date.now();
       self.clock = self.startAt;
       self.expires = normExpire(p.expires, self.startAt);
@@ -301,7 +303,7 @@ export default {
       this.state = 'ready';
       this.clearTimers();
       logInfo('[queue] 入座成功 → play');
-      navTo('play', { code: this.code, name: this.name, icon: this.icon, gatewayUrl: gatewayUrl });
+      navTo('play', { code: this.code, name: this.name, icon: this.icon, gameType: this.gameType, gatewayUrl: gatewayUrl });
     },
     retry: function () {
       if (this.state === 'ready') {
@@ -310,7 +312,7 @@ export default {
       }
       if (this.state === 'expired' || this.state === 'fail' || this.state === 'canceled') {
         logInfo('[queue] 重新排队 → play');
-        navTo('play', { code: this.code, name: this.name, icon: this.icon });
+        navTo('play', { code: this.code, name: this.name, icon: this.icon, gameType: this.gameType });
         return;
       }
       this.tip = '正在刷新排队状态…';

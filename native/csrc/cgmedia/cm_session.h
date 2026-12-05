@@ -69,8 +69,16 @@ typedef struct {
      * 行为不变；只有认得出机型（或将来探测出真实面板）时才会不同。
      * panel_w 目前不参与坐标换算，只用于日志与自检（合成面在面板上占多少列）。 */
     int  panel_x_offset;
+    int  panel_y_offset;
     int  panel_h;
     int  panel_w;
+    /* 多机型视频管线参数（由 device_profile.canvasGeom() 下发）：
+     *   rotation : 0 / 90 / 180 / 270，默认 270（X6 Pro 竖屏面板）
+     *   plane_id : >0 指定 kmssink plane-id（X6 Pro=76）；<=0 自动选面（X3s/P5/X7/X7 Pro）
+     *   sw_scale : 1=插入 videoscale 且 can-scale=false（X7 Pro）；0=硬件缩放 */
+    int  rotation;
+    int  plane_id;
+    int  sw_scale;
     char codec[32];
     int  log_level;
     int  audio_enabled;
@@ -240,6 +248,8 @@ typedef struct {
      * 修复后这个数只统计**真的补上了**的帧 —— 修复前它还包含 TTL 过期 /
      * 轮数用完被误判成「补好了」的帧，所以这个计数曾经虚高。 */
     uint64_t vid_au_repaired;
+    /* 视频 RTP 乱序重排缓冲无损救回的乱序包数（校园网常见 1~3 包乱序）。 */
+    uint64_t vid_jb_reordered;
 
     /* ---- RTCP RR（RFC 3550 §6.4.1 / §A.3）的统计基础（cm_rtp.c 维护）----
      *

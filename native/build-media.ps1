@@ -1,4 +1,4 @@
-# 编译 libjsapi_cgmedia.so（WebRTC: ICE + DTLS-SRTP + RTP 拆包 + GStreamer 出画）
+﻿# 编译 libjsapi_cgmedia.so（WebRTC: ICE + DTLS-SRTP + RTP 拆包 + GStreamer 出画）
 # 输出：libs/libjsapi_cgmedia.so
 $ErrorActionPreference = 'Stop'
 $base = Split-Path -Parent $PSScriptRoot
@@ -38,7 +38,7 @@ $args0 = @(
   "$gst\libgobject-2.0.so.0",
   "$gst\libgmodule-2.0.so.0",
   "$gst\libgstapp-1.0.so.0",
-  '-lpthread', '-lm',
+  '-lpthread', '-lm', '-ldl',
   '-Wl,-soname,libjsapi_cgmedia.so'
 )
 & $zig @args0

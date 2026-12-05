@@ -13,7 +13,7 @@ import { loadNative } from './native.js';
    imgConv 把 webp 拉下来用设备自带 /usr/bin/ffmpeg 转成 png 落到 cache/lru，
    返回 file:// 路径（falcon 的 <image> 支持 file://，真机已验证能画出来）。
    png/jpg 直接跳过，所以正常情况下只对 2 个图标付出 ~230ms。 */
-async function fixWebpIcons(items, keys) {
+export async function fixWebpIcons(items, keys) {
   if (!items || !items.length) return;
   let mod = null;
   try {
@@ -83,7 +83,9 @@ function pickGame(g) {
      * 没法按它过滤 —— 而服务端根本没有限免列表接口（实测 tab_type/tab_id/
      * sort 传 free 都被忽略，返回的还是同一份 989 条手游列表）。
      * 面板上的「限免」只能靠它自己筛。 */
-    freeDaily: Number(d.daily_free_time || g.daily_free_time || 0) || 0
+    freeDaily: Number(d.daily_free_time || g.daily_free_time || 0) || 0,
+    reservationStatus: d.reservation_status || g.reservation_status || '',
+    isReservation: (d.reservation_status || g.reservation_status) === 'under-reservation'
   };
 }
 
@@ -236,6 +238,8 @@ export async function loadGameDetail(code) {
   item.carousels = g.carousels || [];
   item.supportGamepad = !!g.support_physical_gamepad;
   item.canHangUp = !!g.can_hang_up;
+  item.reservationStatus = g.reservation_status || '';
+  item.isReservation = g.reservation_status === 'under-reservation';
   return item;
 }
 

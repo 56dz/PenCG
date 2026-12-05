@@ -139,6 +139,7 @@ const G = {
   encrypt: '',
   offset: 0,
   nickname: '',
+  avatar: '',
   phone: '',
   freeTimeLeft: 0,
   vip: null,
@@ -159,6 +160,7 @@ export function applyLogin(payload) {
   G.encrypt = (payload && payload.encrypt) || '';
   G.offset = offsetFromEncrypt(G.encrypt);
   G.nickname = (payload && payload.nickname) || '';
+  if (payload && payload.avatar) G.avatar = String(payload.avatar);
   G.phone = (payload && (payload.phone || payload.mobile)) || G.phone || '';
   G.freeTimeLeft = (payload && payload.free_time_left) || 0;
   G.vip = (payload && payload.vip) || null;
@@ -180,6 +182,7 @@ export function setUser(user) {
   G.user = user;
   if (user) {
     if (user.nickname) G.nickname = user.nickname;
+    if (user.avatar) G.avatar = String(user.avatar);
     if (user.phone || user.mobile) G.phone = user.phone || user.mobile;
     if (typeof user.free_time_left === 'number') G.freeTimeLeft = user.free_time_left;
     if (typeof user.is_vip === 'boolean') G.isVip = user.is_vip;
@@ -194,6 +197,7 @@ export function clearSession() {
   G.encrypt = '';
   G.offset = 0;
   G.user = null;
+  G.avatar = '';
   G.isVip = false;
 }
 

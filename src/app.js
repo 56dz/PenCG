@@ -1,8 +1,9 @@
 import { BasePage } from './base-page.js';
-import { stopPlay, mediaState, currentGameCode, inputBusy } from './services/media.js';
+import { stopPlay, mediaState, currentGameCode, inputBusy, setAppHidden } from './services/media.js';
 import { stopGame } from './services/session.js';
-import { getScreenState, screenStateName, isScreenNotOn } from './services/screen.js';
-import { bootProfile, FALLBACK_WIDTH, FALLBACK_HEIGHT, readCustomEnv } from './services/device_profile.js';
+import { getScreenState, screenStateName, isScreenNotOn, keepAliveStop } from './services/screen.js';
+import { bootProfile, applyNativeDeviceInfo, FALLBACK_WIDTH, FALLBACK_HEIGHT, readCustomEnv } from './services/device_profile.js';
+import { loadNative, callJSON } from './services/native.js';
 import { DEV_DESIGN_WIDTH } from './dev-autostart.js';
 
 // 逻辑画布宽度来自设备 profile（真机截屏 + cfg.json 证实）：
@@ -33,6 +34,7 @@ class App extends $falcon.App {
 
   onLaunch(options) {
     super.onLaunch(options);
+    try { setAppHidden(false); } catch (e) {}
     /* 屏幕适配验收开关：0 = 关闭（量产恒为 0，见 dev-autostart.js）。
      * 必须在 bootProfile() 之前写，因为它读的就是 custom 通道。
      *
@@ -77,10 +79,39 @@ class App extends $falcon.App {
         (BOOT && BOOT.layoutFixed ? ' ★layoutFixed(base.less 仍是 960 布局)' : ''));
     } catch (e) {}
     try { console.error('[pencg][life] app onLaunch viewport=' + DESIGN_WIDTH); } catch (e) {}
+    /* 异步向 cgnative 探测真实硬件 cfg.json（宽/高/偏移/旋转/板型），
+     * 写回 $falcon.env.custom 供后续冷启动同步生效；若首次启动宽度与当前
+     * viewport 不一致则立即纠偏 setViewPort。 */
+    const selfApp = this;
+    try {
+      loadNative().then(function (mod) {
+        if (!mod || typeof mod.deviceInfo !== 'function') return;
+        const hw = callJSON(mod, 'deviceInfo', []);
+        const p = applyNativeDeviceInfo(hw);
+        if (!p) return;
+        try {
+          console.error('[pencg][I] [device] native hw=' + p.width + 'x' + p.height +
+            ' model=' + p.model + ' rot=' + p.rotation +
+            ' xoff=' + p.panelXOffset + ' plane=' + p.planeId +
+            ' swScale=' + p.swScale + ' arch=' + (p.arch || '-') +
+            ' gst=' + (p.hasGst ? 1 : 0) + ' mpp=' + (p.hasMpp ? 1 : 0) +
+            ' host=' + (p.hostname || '-') + ' dt=' + (p.dtModel || '-'));
+        } catch (e) {}
+        if (p.width > 0 && p.width !== DESIGN_WIDTH &&
+            (!BOOT || (BOOT.source !== 'force' && BOOT.source !== 'custom'))) {
+          DESIGN_WIDTH = p.width;
+          try {
+            selfApp.setViewPort(DESIGN_WIDTH);
+            console.error('[pencg][life] app viewport adjusted -> ' + DESIGN_WIDTH);
+          } catch (e) {}
+        }
+      }).catch(function () {});
+    } catch (e) {}
   }
 
   onShow() {
     super.onShow();
+    try { setAppHidden(false); } catch (e) {}
     try { console.error('[pencg][life] app onShow'); } catch (e) {}
   }
 
@@ -157,6 +188,10 @@ class App extends $falcon.App {
       console.error('[pencg][life] app onHide 真退后台 → stopPlay streaming=' +
         (streaming ? 1 : 0) + ' code=' + (code || '-'));
     } catch (e) {}
+    /* 先拉起真退后台闸门并通知 play 页拆掉 500ms 轮询/重连/保活，防止停流 8s 后
+       checkStall() 在后台把 cgmedia 重新拉起、把 KMS 平面再次覆盖到桌面。 */
+    try { setAppHidden(true); } catch (e) {}
+    try { keepAliveStop(); } catch (e) {}
     try {
       const p = stopPlay();
       if (p && p.catch) p.catch(function () {});

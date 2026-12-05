@@ -47,7 +47,6 @@ void cm_box_set_caps_video(cm_box *b, int w, int h) { (void)b; (void)w; (void)h;
 uint64_t cm_box_pushed(cm_box *b) { (void)b; return 0; }
 uint64_t cm_box_pushed_bytes(cm_box *b) { (void)b; return 0; }
 void cm_send_pli(cm_sess *s) { (void)s; }
-static int g_pliecho = 0;
 void cm_emit(cm_sess *s, const char *fmt, ...) { (void)s; (void)fmt; }
 
 /* ---------- Annex-B 文件 -> NAL 列表 ---------- */
@@ -338,6 +337,263 @@ static cm_sess *mk_sess(void) {
     return s;
 }
 
+typedef struct {
+    int len;
+    unsigned char data[2048];
+} raw_rtp_t;
+
+static void build_rtp(raw_rtp_t *out, uint16_t seq, uint32_t ts, int marker,
+                      const unsigned char *pl, int plen) {
+    out->data[0] = 0x80;
+    out->data[1] = (unsigned char)(96 | (marker ? 0x80 : 0));
+    out->data[2] = (unsigned char)(seq >> 8);
+    out->data[3] = (unsigned char)seq;
+    out->data[4] = (unsigned char)(ts >> 24);
+    out->data[5] = (unsigned char)(ts >> 16);
+    out->data[6] = (unsigned char)(ts >> 8);
+    out->data[7] = (unsigned char)ts;
+    memset(out->data + 8, 0, 4);
+    memcpy(out->data + 12, pl, (size_t)plen);
+    out->len = 12 + plen;
+}
+
+static void mk_p_slice(unsigned char *buf, int fn, int payload_bytes, unsigned char fill) {
+    int i;
+    buf[0] = 0x41;
+    buf[1] = (unsigned char)(0xE0 | ((fn & 0xF) << 1));
+    buf[2] = 0x80;
+    for (i = 3; i < payload_bytes; i++) buf[i] = fill;
+}
+
+/* 构造 g_nals 的 RTP 流并测试 1~3 包乱序重排（小 MTU 强制走 FU-A 拆片），
+ * 断言：乱序后推帧数、每帧字节与正序输入完全一致，且 0 丢包 / 0 AU 丢弃。 */
+static void test_stream_reorder(void) {
+    int i, mtu = 400;
+    int cap = 4096, npkt = 0;
+    raw_rtp_t *pkts = malloc((size_t)cap * sizeof(raw_rtp_t));
+    uint16_t seq = 5000;
+    uint32_t ts = 9000;
+    push_t *base_pushes = NULL;
+    int base_n = 0;
+    cm_sess *s;
+
+    for (i = 0; i < g_nnals; i++) {
+        const unsigned char *nal = g_nals[i].p;
+        int nn = g_nals[i].n;
+        int t = nal[0] & 0x1F;
+        int marker = marker_for(0, i);
+        if (i > 0 && is_slice(nal, nn) && nalu_first_mb(nal, nn) == 0) ts += 3000;
+        if (nn + 12 <= mtu) {
+            if (npkt == cap) { cap *= 2; pkts = realloc(pkts, (size_t)cap * sizeof(raw_rtp_t)); }
+            build_rtp(&pkts[npkt++], seq++, ts, marker, nal, nn);
+        } else {
+            int off = 1, first = 1;
+            unsigned char fup[1500];
+            while (off < nn) {
+                int chunk = nn - off;
+                int last;
+                if (chunk > mtu - 14) chunk = mtu - 14;
+                last = (off + chunk >= nn);
+                fup[0] = (unsigned char)((nal[0] & 0xE0) | 28);
+                fup[1] = (unsigned char)((first ? 0x80 : 0) | (last ? 0x40 : 0) | t);
+                memcpy(fup + 2, nal + off, (size_t)chunk);
+                if (npkt == cap) { cap *= 2; pkts = realloc(pkts, (size_t)cap * sizeof(raw_rtp_t)); }
+                build_rtp(&pkts[npkt++], seq++, ts, (last && marker), fup, chunk + 2);
+                off += chunk;
+                first = 0;
+            }
+        }
+    }
+
+    /* 1. 正序基线 */
+    s = mk_sess();
+    clear_pushes();
+    for (i = 0; i < npkt; i++) {
+        cm_rtp_on_packet(s, pkts[i].data, pkts[i].len, "127.0.0.1", 5000);
+    }
+    cm_sleep_ms(200);
+    cm_rtp_au_join_tick(s);
+    base_n = g_npush;
+    base_pushes = malloc((size_t)(base_n > 0 ? base_n : 1) * sizeof(push_t));
+    for (i = 0; i < base_n; i++) {
+        base_pushes[i].len = g_pushes[i].len;
+        base_pushes[i].key = g_pushes[i].key;
+        base_pushes[i].data = malloc((size_t)g_pushes[i].len);
+        memcpy(base_pushes[i].data, g_pushes[i].data, (size_t)g_pushes[i].len);
+    }
+    cm_rtp_reset(s);
+    pthread_mutex_destroy(&s->gst_mu);
+    free(s);
+
+    /* 2. 注入 1~3 包乱序（每 7 包把连续 3 个包逆序投递，跨越 FU-A 与帧边界） */
+    s = mk_sess();
+    clear_pushes();
+    for (i = 0; i < npkt; ) {
+        if (i + 3 < npkt && (i % 7) == 1) {
+            cm_rtp_on_packet(s, pkts[i + 2].data, pkts[i + 2].len, "127.0.0.1", 5000);
+            cm_rtp_on_packet(s, pkts[i + 1].data, pkts[i + 1].len, "127.0.0.1", 5000);
+            cm_rtp_on_packet(s, pkts[i + 0].data, pkts[i + 0].len, "127.0.0.1", 5000);
+            i += 3;
+        } else {
+            cm_rtp_on_packet(s, pkts[i].data, pkts[i].len, "127.0.0.1", 5000);
+            i++;
+        }
+    }
+    cm_sleep_ms(200);
+    cm_rtp_au_join_tick(s);
+
+    {
+        int ok = (g_npush == base_n && s->stats.vid_lost == 0 &&
+                  s->stats.vid_au_drop == 0 && s->stats.vid_reorder == 0 &&
+                  s->stats.vid_jb_reordered > 0);
+        if (ok) {
+            for (i = 0; i < base_n; i++) {
+                if (g_pushes[i].len != base_pushes[i].len ||
+                    memcmp(g_pushes[i].data, base_pushes[i].data, (size_t)base_pushes[i].len) != 0) {
+                    ok = 0;
+                    printf("    !! 乱序重排后第 %d 帧字节不一致 (got=%d want=%d)\n",
+                           i, g_pushes[i].len, base_pushes[i].len);
+                    break;
+                }
+            }
+        }
+        printf("  %-22s base=%d got=%d jbReord=%llu lost=%llu auDrop=%llu reorder=%llu  %s\n",
+               "JB(1~3包乱序零损)", base_n, g_npush,
+               (unsigned long long)s->stats.vid_jb_reordered,
+               (unsigned long long)s->stats.vid_lost,
+               (unsigned long long)s->stats.vid_au_drop,
+               (unsigned long long)s->stats.vid_reorder,
+               ok ? "OK" : "*** FAIL ***");
+        if (!ok) g_fail = 1;
+    }
+
+    for (i = 0; i < base_n; i++) free(base_pushes[i].data);
+    free(base_pushes);
+    cm_rtp_reset(s);
+    pthread_mutex_destroy(&s->gst_mu);
+    free(s);
+    free(pkts);
+}
+
+/* 专项回归测试：
+ *   1) JB 15ms 提前 NACK + <45ms 到达无损恢复（不触发 lost/auDrop）；
+ *   2) >45ms 超时后 FU-A 中间片晚于 end=1 到达的 RTX 保护（Bug A）；
+ *   3) FU-A start 遇 au_broken && have_data 时触发 flush 记账而非静默 reset；
+ *   4) au_frame_num 延后对比：被丢弃的坏 P 帧不提前推进 prev_frame_num（Bug D）。 */
+static void test_jb_and_bug_fixes(void) {
+    static const unsigned char sps[] = {0x67, 0x42, 0x00, 0x1E, 0xF4, 0x4B, 0x80};
+    static const unsigned char pps[] = {0x68, 0xCE, 0x3C, 0x80};
+    static const unsigned char idr[] = {0x65, 0xB8, 0x80, 0xAA, 0xBB, 0xCC};
+    unsigned char p1[40], p2[60], p3[40];
+    unsigned char fup_start[25], fup_mid[25], fup_end[25];
+    raw_rtp_t r;
+    cm_sess *s;
+    unsigned char nbuf[64];
+    int nack_n, ok;
+
+    mk_p_slice(p1, 1, sizeof(p1), 0x11);
+    mk_p_slice(p2, 2, sizeof(p2), 0x22);
+    mk_p_slice(p3, 3, sizeof(p3), 0x33);
+
+    /* ---- 1) JB 15ms 提前 NACK + <45ms 到达无损恢复 ---- */
+    s = mk_sess();
+    clear_pushes();
+    build_rtp(&r, 100, 9000, 0, sps, sizeof(sps)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 101, 9000, 0, pps, sizeof(pps)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 102, 9000, 1, idr, sizeof(idr)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    /* P1 拆成 3 片 FU-A：先发 start(103) 和 end(105)，扣留 mid(104) */
+    fup_start[0] = (0x41 & 0xE0) | 28; fup_start[1] = 0x80 | 1; memcpy(fup_start + 2, p2 + 1, 18);
+    fup_mid[0]   = (0x41 & 0xE0) | 28; fup_mid[1]   = 0x00 | 1; memcpy(fup_mid + 2,   p2 + 19, 20);
+    fup_end[0]   = (0x41 & 0xE0) | 28; fup_end[1]   = 0x40 | 1; memcpy(fup_end + 2,   p2 + 39, 21);
+    build_rtp(&r, 103, 12000, 0, fup_start, 20); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 105, 12000, 1, fup_end,   23); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    cm_sleep_ms(20); /* 超过 JB_NACK_MS(15ms)，未到 JB_WAIT_MS(45ms) */
+    cm_rtp_au_join_tick(s);
+    nack_n = cm_rtp_take_nack_gaps(s, nbuf, 16);
+    ok = (nack_n == 1 && ((uint16_t)(nbuf[0] << 8) | nbuf[1]) == 104 && s->stats.vid_lost == 0);
+    /* 在 45ms 内补到 104 */
+    build_rtp(&r, 104, 12000, 0, fup_mid, 22); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 106, 15000, 1, p1, sizeof(p1)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    cm_sleep_ms(170);
+    cm_rtp_au_join_tick(s);
+    ok = ok && (cm_rtp_take_nack_gaps(s, nbuf, 16) == 0) &&
+         (s->stats.vid_jb_reordered == 1) && (s->stats.vid_lost == 0) &&
+         (s->stats.vid_au_drop == 0) && (g_npush == 3);
+    printf("  %-22s nack_early=%d jbReord=%llu lost=%llu pushes=%d  %s\n",
+           "JB(15ms NACK+<45ms救回)", nack_n,
+           (unsigned long long)s->stats.vid_jb_reordered,
+           (unsigned long long)s->stats.vid_lost, g_npush,
+           ok ? "OK" : "*** FAIL ***");
+    if (!ok) g_fail = 1;
+    cm_rtp_reset(s); pthread_mutex_destroy(&s->gst_mu); free(s);
+
+    /* ---- 2) >45ms 超时后 FU-A 中间片晚于 end=1 到达（Bug A RTX 保护） ---- */
+    s = mk_sess();
+    clear_pushes();
+    build_rtp(&r, 200, 9000, 0, sps, sizeof(sps)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 201, 9000, 0, pps, sizeof(pps)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    /* IDR 拆 3 片 FU-A，扣留 mid(203) 超过 45ms */
+    fup_start[0] = (0x65 & 0xE0) | 28; fup_start[1] = 0x80 | 5; fup_start[2] = 0xB8; fup_start[3] = 0x80;
+    fup_mid[0]   = (0x65 & 0xE0) | 28; fup_mid[1]   = 0x00 | 5; memset(fup_mid + 2, 0xAA, 10);
+    fup_end[0]   = (0x65 & 0xE0) | 28; fup_end[1]   = 0x40 | 5; memset(fup_end + 2, 0xBB, 10);
+    build_rtp(&r, 202, 9000, 0, fup_start, 4);  cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 204, 9000, 1, fup_end,   12); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    cm_sleep_ms(60); /* > JB_WAIT_MS(45ms)，超时触发真实缺口登记 + end=1 清掉 in_fu */
+    cm_rtp_au_join_tick(s);
+    /* 新帧到达触发 IDR hold（挂起等重传） */
+    build_rtp(&r, 205, 12000, 1, p1, sizeof(p1)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    /* 现在 mid(203) 作为重传到达（此时 in_fu==0，旧代码会丢掉并假修好） */
+    build_rtp(&r, 203, 9000, 0, fup_mid, 12); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    ok = (s->stats.vid_nack_recovered == 1 && s->stats.vid_au_repaired == 1 &&
+          g_npush == 1 && g_pushes[0].key == 1);
+    /* 确认还原的字节里 0xAA(mid) 在 0xBB(end) 之前 */
+    if (ok) {
+        int len = g_pushes[0].len;
+        const unsigned char *d = g_pushes[0].data;
+        if (len < 22 || d[len - 20] != 0xAA || d[len - 10] != 0xBB) ok = 0;
+    }
+    printf("  %-22s recov=%llu auRep=%llu pushes=%d  %s\n",
+           "BugA(晚于end的重传保护)",
+           (unsigned long long)s->stats.vid_nack_recovered,
+           (unsigned long long)s->stats.vid_au_repaired, g_npush,
+           ok ? "OK" : "*** FAIL ***");
+    if (!ok) g_fail = 1;
+    cm_rtp_reset(s); pthread_mutex_destroy(&s->gst_mu); free(s);
+
+    /* ---- 3) Bug D(au_frame_num 延后对比) + FU-A start 遇 au_broken 走 flush ---- */
+    s = mk_sess();
+    clear_pushes();
+    build_rtp(&r, 300, 9000, 0, sps, sizeof(sps)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 301, 9000, 0, pps, sizeof(pps)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 302, 9000, 1, idr, sizeof(idr)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    /* P1(fn=1) 完整推入 */
+    build_rtp(&r, 303, 12000, 1, p1, sizeof(p1)); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    /* P2(fn=2) 拆 3 片 FU-A，缺 mid(305) 且超过 45ms -> au_broken=1, have_data=1 */
+    fup_start[0] = (0x41 & 0xE0) | 28; fup_start[1] = 0x80 | 1; memcpy(fup_start + 2, p2 + 1, 18);
+    fup_end[0]   = (0x41 & 0xE0) | 28; fup_end[1]   = 0x40 | 1; memcpy(fup_end + 2,   p2 + 39, 21);
+    build_rtp(&r, 304, 15000, 0, fup_start, 20); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 306, 15000, 1, fup_end,   23); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    cm_sleep_ms(60);
+    cm_rtp_au_join_tick(s);
+    /* 紧接着 P3(fn=3) 用 FU-A start(307) 到达：应先把坏 P2 flush 记账(pDrop=1)，再拼 P3 */
+    fup_start[0] = (0x41 & 0xE0) | 28; fup_start[1] = 0x80 | 1; memcpy(fup_start + 2, p3 + 1, 18);
+    fup_end[0]   = (0x41 & 0xE0) | 28; fup_end[1]   = 0x40 | 1; memcpy(fup_end + 2,   p3 + 39, 1);
+    build_rtp(&r, 307, 18000, 0, fup_start, 20); cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    build_rtp(&r, 308, 18000, 1, fup_end,   3);  cm_rtp_on_packet(s, r.data, r.len, "127.0.0.1", 5000);
+    cm_sleep_ms(170);
+    cm_rtp_au_join_tick(s);
+    /* 期望：IDR + P1 + P3 共 3 帧推入；P2 被计入 vid_p_drop==1；
+     * 因 P2 未推给解码器，prev_frame_num 停在 1，P3(fn=3) 推入时检测到 frameGap==1！ */
+    ok = (g_npush == 3 && s->stats.vid_p_drop == 1 && s->stats.vid_frame_gap == 1);
+    printf("  %-22s pushes=%d pDrop=%llu frameGap=%llu  %s\n",
+           "BugD(frame_num延后+flush)", g_npush,
+           (unsigned long long)s->stats.vid_p_drop,
+           (unsigned long long)s->stats.vid_frame_gap,
+           ok ? "OK" : "*** FAIL ***");
+    if (!ok) g_fail = 1;
+    cm_rtp_reset(s); pthread_mutex_destroy(&s->gst_mu); free(s);
+}
+
 int main(int argc, char **argv) {
     const char *file = argc > 1 ? argv[1] : ".tmp/vpu/au_fail.h264";
     int mtu = argc > 2 ? atoi(argv[2]) : 1200;
@@ -422,6 +678,8 @@ int main(int argc, char **argv) {
         pthread_mutex_destroy(&s->gst_mu);
         free(s);
     }
+    test_stream_reorder();
+    test_jb_and_bug_fixes();
     printf("%s\n", g_fail ? "RESULT: FAIL" : "RESULT: PASS");
     return g_fail;
 }

@@ -190,6 +190,28 @@
 /* 当前 AU 最多同时缺多少片（用于判断「洞补完了没有」）。 */
 #define AU_MISS_MAX 256
 
+/* ---------- 视频 RTP 乱序重排缓冲（校园网 1~3 包乱序根治） ----------
+ *
+ * 真机校园网实测（2026-11-30，au_a.h264 + DictPen 日志）：
+ *   前 22 秒内 12 次 "rtp gap"，nackSent=1、nackRecovered=12、gapForgot=0 ——
+ *   几乎全部都是 1~3 包的无线乱序（<15ms 到达），根本不是真丢包。
+ *   没有重排缓冲时，1 包乱序直接打穿三条路径：
+ *     1) FU-A 中间片晚于 end=1 到达 → 被 if(!in_fu) 丢弃但 gap_satisfied 仍清零
+ *        au_missing → 缺片 AU 被当成「AU repaired」推给硬解（t287.h264 实测
+ *        CABAC 失败、1208 宏块损毁）；
+ *     2) FU-A start 晚 1 包到达 → 被 range check 判 stale 拒收 → 整帧 70 包报废；
+ *     3) 新帧开头的乱序反向污染上一帧完整 AU → 被 FU-A start 的 rtp_reset_au()
+ *        静默删除（au_a.h264 凭空少 3 帧、auDrop=0/pDrop=0/frameGap=0）。
+ *
+ * 在拆包器前面加 64 槽按 seq 重排缓冲：
+ *   - 按序包（d==0）零拷贝直通，0ms 额外延迟；
+ *   - 乱序包（0<d<64）暂存最多 JB_WAIT_MS(45ms)，等缺失 seq 到齐后严格按序投递；
+ *   - 超过 JB_NACK_MS(15ms) 仍未到则提前登记 NACK，超过 JB_WAIT_MS 才判真丢包。 */
+#define JB_CAP      64
+#define JB_PKT_MAX  1600
+#define JB_WAIT_MS  45
+#define JB_NACK_MS  15
+
 
 typedef struct {
     cm_buf frame;   /* 正在拼的帧（含 Annex-B 起始码） */
@@ -365,7 +387,25 @@ typedef struct {
     int log2_fn;                /* SPS 里的 log2_max_frame_num（frame_num 位宽） */
     int prev_frame_num;
     int have_frame_num;
+    int au_frame_num;           /* 当前 AU 首 slice 的 frame_num（-1 = 未知），仅在真正 push 时对比 */
     uint64_t vid_frame_gap;     /* 已检测到的整帧丢失总数（统计用） */
+
+    /* 视频 RTP 乱序重排缓冲（位于 H.264 拆包器之前） */
+    struct {
+        int      used;
+        uint16_t seq;
+        uint32_t ts;
+        int      marker;
+        int      len;
+        uint64_t arr_ms;
+        unsigned char data[JB_PKT_MAX];
+    } jb[JB_CAP];
+    int      jb_count;
+    int      jb_have_next;
+    uint16_t jb_next_seq;
+    uint64_t jb_stall_since_ms;
+    int      jb_nack_queued;
+    uint64_t jb_reordered;
 
     int sess_id;            /* 归属会话；换会话时整体复位（防跨局残留） */
 } rtp_ctx;
@@ -573,6 +613,10 @@ static int slice_parse(const unsigned char *nal, int n, int *out_first_mb,
 static void rtp_reset_au(void);
 static void flush_frame(cm_sess *s);
 static void kf_request(cm_sess *s, const char *why);   /* note_frame_num 要用 */
+static void jb_check_timeout(cm_sess *s, uint64_t now);
+static void jb_reset(void);
+static void rtp_deliver_video(cm_sess *s, const unsigned char *payload, int plen,
+                              int marker, uint16_t seq, uint32_t ts);
 
 #define AU_HOLD_MAX_MS 150
 /* 压住一个多 slice AU 的硬上限。软上限（AU_HOLD_MAX_MS）靠「码流静默」触发，
@@ -629,7 +673,7 @@ static void note_frame_num(cm_sess *s, int key, int fn) {
     s->stats.vid_frame_gap += (uint64_t)(delta - 1);
     CM_LOGW("#%d whole frame(s) lost: frame_num %d -> %d (delta=%d), "
             "MPP will keep stale content until an IDR (total %llu) -> request IDR",
-            s->id, fn - delta, fn, delta, (unsigned long long)g_rtp.vid_frame_gap);
+            s->id, (fn - delta + mod) % mod, fn, delta, (unsigned long long)g_rtp.vid_frame_gap);
     if (s->cfg.policy) s->have_kf = 0;
     kf_request(s, "whole frame lost");
 }
@@ -730,11 +774,8 @@ static void au_on_slice_done(cm_sess *s, int marker) {
     if (g_rtp.au_slice_unknown) {
         /* 有 slice 解析不出来：这个 AU 的边界无法判断，整帧退回旧行为
          * —— 旧行为就是「只在 marker 上 flush」。
-         *
-         * 这里必须判 marker：FU-A 的 end 只说明一个分片拼完了，并不代表
-         * 帧结束；若此时无条件 flush，等于把一段残缺 AU 推给解码器，
-         * 正好制造我们这次要消灭的那种 VPU 复位。 */
-        if (marker) flush_frame(s);
+         * 若当前是晚到重传片，延迟到 rtp_deliver_video 摘完缺口后再 flush。 */
+        if (marker && !g_rtp.pkt_is_rtx) flush_frame(s);
         return;
     }
     if (!marker) {
@@ -778,11 +819,13 @@ uint64_t cm_rtp_au_joined(void) {
     return g_rtp.au_joined;
 }
 
-/* 多 slice AU 的兜底放行。cm_media.c 的主循环每轮调一次。 */
+/* 多 slice AU 的兜底放行 + 乱序重排缓冲超时推进。cm_media.c 的主循环每轮调一次。 */
 void cm_rtp_au_join_tick(cm_sess *s) {
     if (!s) return;
     pthread_mutex_lock(&g_rtp_mu);
     uint64_t now = cm_now_ms();
+    jb_check_timeout(s, now);
+    now = cm_now_ms();
     int soft = (g_rtp.au_marker_until && (int64_t)(now - g_rtp.au_marker_until) >= 0);
     int hard = (g_rtp.au_hold_start_ms &&
                 (int64_t)(now - g_rtp.au_hold_start_ms) >= (int64_t)AU_HOLD_HARD_MAX_MS);
@@ -853,6 +896,7 @@ static void rtp_reset_au(void) {
     g_rtp.au_marker_until = 0;
     g_rtp.au_hold_start_ms = 0;
     g_rtp.au_slice_unknown = 0;
+    g_rtp.au_frame_num = -1;
 }
 
 /* 整会话复位。g_rtp 是进程级单例，而 cgmedia 一次只跑一路云游戏：
@@ -860,6 +904,7 @@ static void rtp_reset_au(void) {
  * 新一局，症状是「新一局一开就花屏/绿屏」（bug 4 的可疑成因之一）。 */
 static void rtp_reset_all(void) {
     rtp_reset_au();
+    jb_reset();
     g_rtp.have_seq = 0;
     g_rtp.last_seq = 0;
     g_rtp.drop_streak = 0;
@@ -1529,6 +1574,47 @@ static void flush_frame(cm_sess *s) {
     if (!key && !s->have_kf) {
         if (s->kf_starve_ms && now > s->kf_starve_ms &&
             (now - s->kf_starve_ms) >= IDR_STARVE_RELAX_MS) {
+            /* ★ 开局硬门槛：还没收到过 SPS/PPS 时绝不 relax 放行裸 P 帧
+             * （推给 h264parse 只会被全部丢弃且误置 video_ok=1 / have_kf=1）。 */
+            if (!g_rtp.sps_ok || !g_rtp.pps_ok) {
+                if (s->policy_giveups < POLICY_MAX_GIVEUPS) {
+                    s->stats.vid_relax_dropped++;
+                    if (!s->policy_gave_up) {
+                        s->policy_gave_up = 1;
+                        s->policy_giveups++;
+                        s->last_giveup_ms = now;
+                        CM_LOGW("#%d startup IDR+SPSPPS starvation %.1fs: "
+                                "refuse pushing raw P without params, ask JS to switch session (%d/%d)",
+                                s->id, (double)(IDR_STARVE_RELAX_MS) / 1000.0,
+                                s->policy_giveups, POLICY_MAX_GIVEUPS);
+                        cm_emit(s, "{\"t\":\"error\",\"msg\":\"need fresh IDR\",\"code\":-8}");
+                    }
+                    s->stats.vid_gate_drop++;
+                    g_rtp.drop_streak++;
+                    rtp_reset_au();
+                    return;
+                }
+            }
+            /* ★ 开局尚未收到任何完整 IDR（kf_count == 0）时，MPP DPB 中完全没有参考帧，
+             * 放行 P 帧必然导致全屏严重像素残留：此时优先向 JS 要一次新会话拿干净开局 IDR，
+             * 受 POLICY_MAX_GIVEUPS 上限保护不会死循环。 */
+            if (s->kf_count == 0 && s->policy_giveups < POLICY_MAX_GIVEUPS) {
+                s->stats.vid_relax_dropped++;
+                if (!s->policy_gave_up) {
+                    s->policy_gave_up = 1;
+                    s->policy_giveups++;
+                    s->last_giveup_ms = now;
+                    CM_LOGW("#%d initial IDR starvation %.1fs (no reference frame yet): "
+                            "keep gate closed to avoid startup artifacts, ask JS to switch session (%d/%d)",
+                            s->id, (double)(IDR_STARVE_RELAX_MS) / 1000.0,
+                            s->policy_giveups, POLICY_MAX_GIVEUPS);
+                    cm_emit(s, "{\"t\":\"error\",\"msg\":\"need fresh IDR\",\"code\":-8}");
+                }
+                s->stats.vid_gate_drop++;
+                g_rtp.drop_streak++;
+                rtp_reset_au();
+                return;
+            }
             /* ★★ 网络波动策略在这里分叉（cm_cfg.policy，见 cm_session.h）★★
              *
              * 共同事实（2026-11-15 真机定案）：网关对一个会话的 IDR 周期可以
@@ -1708,11 +1794,26 @@ static void flush_frame(cm_sess *s) {
                         need_sps ? "SPS" : "", need_pps ? "PPS" : "",
                         (int)g_rtp.sps.len, (int)g_rtp.pps.len, base_n);
             }
+        } else if (g_rtp.au_has_sps && g_rtp.au_has_pps) {
+            s->params_pushed = 1;
         }
     } else if (g_rtp.au_has_sps || g_rtp.au_has_pps) {
         /* AU 自带参数集（网关开局那个 STAP-A 就在这一帧里）：即使不是 key
          * 也说明下游已经拿到过参数集，别再重复注入。 */
         s->params_pushed = 1;
+    }
+
+    /* ★ 修复 Bug D：只在**真正要推给解码器**的帧上检查 frame_num 连续性。
+     * 旧代码在收包解析 slice 头时就调用 note_frame_num()，若该帧随后因残缺/重排被丢弃，
+     * prev_frame_num 已经被提前推进，导致下一帧推给解码器时完全看不出参考帧断档。 */
+    if (g_rtp.au_frame_num >= 0) {
+        note_frame_num(s, key, g_rtp.au_frame_num);
+        if (!key && s->cfg.policy && !s->have_kf) {
+            /* 画质优先档刚检出整帧丢失并关闸：这一帧也不推，防止污染参考帧 */
+            s->stats.vid_gate_drop++;
+            rtp_reset_au();
+            return;
+        }
     }
 
     if (key) mark_keyframe(s);
@@ -1883,9 +1984,25 @@ static int au_miss_contains(uint16_t seq) {
     }
     return 0;
 }
-static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, uint16_t seq) {
+/* 正常包走 note_slice 判边界；晚到重传分片属于当前 AU，只补登记切片信息不触发 flush。 */
+static int note_slice_pkt(int ok, int fm) {
+    if (!g_rtp.pkt_is_rtx) return note_slice(ok, fm);
+    if (ok) {
+        if (g_rtp.au_slices == 0 || fm < g_rtp.au_min_first_mb) {
+            g_rtp.au_min_first_mb = fm;
+        }
+        g_rtp.au_slices++;
+        if (g_rtp.au_slices > 1) g_rtp.au_multislice = 1;
+    } else {
+        note_slice(0, 0);
+    }
+    return 0;
+}
+
+/* 返回 1 = 实际向 g_rtp.frame 追加了 payload；0 = 未追加（被丢弃/忽略/写失败）。 */
+static int handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, uint16_t seq) {
     int nal_type;
-    if (n < 1) return;
+    if (n < 1) return 0;
 
     /* --- hold 闸门：IDR 挂着等重传时，只允许重传包进来 ---
      *
@@ -1924,7 +2041,7 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
                 CM_LOGI("#%d IDR hold: dropped %llu new-AU pkt(s) waiting for retransmits",
                         s->id, (unsigned long long)g_rtp.au_hold_drop);
             }
-            return;
+            return 0;
         }
     }
 
@@ -1932,6 +2049,7 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
 
     if (nal_type == 24) { /* STAP-A */
         int o = 1;
+        int added = 0;
         /* ★ F1 附带修正：STAP-A 分支以前从不设置 au_start_ms，于是
          * gap_upgrade_since(au_start_ms) 用的是**别的 AU 残留的旧时刻**
          * （或者 0，导致 sha 全部通过、把无关缺口升成 IDR 优先级）。
@@ -1962,13 +2080,23 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
             if (t == 1 || t == 5) {
                 int fm = 0, st = 0, fnum = -1;
                 int ok = (slice_parse(p + o, sz, &fm, &st, g_rtp.log2_fn, &fnum) == 0);
-                if (ok && fm == 0 && fnum >= 0) note_frame_num(s, t == 5, fnum);
                 /* ★ 多 slice 修复：STAP-A 里如果出现「新图像的第一个 slice」，
                  * 先把正在攒的 AU 放出去，避免两帧拼成一个 AU。 */
-                if (note_slice(ok, fm)) {
+                if (note_slice_pkt(ok, fm)) {
                     au_flush_boundary(s);
+                    if (g_rtp.au_hold_state == 1) {
+                        if (t == 5) {
+                            g_rtp.au_hold_state = 2;
+                            g_rtp.au_hold_until_ms = 0;
+                            rtp_reset_au();
+                        } else {
+                            g_rtp.au_hold_drop++;
+                            return added;
+                        }
+                    }
                     note_slice(ok, fm);   /* 复位后重新登记 */
                 }
+                if (ok && fm == 0 && fnum >= 0) g_rtp.au_frame_num = fnum;
                 g_rtp.au_has_slice = 1;
             }
             if (t == 5) g_rtp.au_has_idr = 1;
@@ -1981,9 +2109,10 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
                     au_seg_add(seq, off, 4u + (uint32_t)sz);
                     if (t == 7) g_rtp.au_has_sps = 1;
                     else if (t == 8) g_rtp.au_has_pps = 1;
+                    added = 1;
+                    g_rtp.have_data = 1;
                 }
             }
-            g_rtp.have_data = 1;
             o += sz;
         }
         /* STAP-A 自带 SPS/PPS 时说明它是关键帧的开头，给它对应的缺口升级优先级 */
@@ -1996,13 +2125,15 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
          * 丢掉的 IDR 永远等不回来 —— 这正是「马赛克残留会一直持续」而不是
          * 「闪一帧就过」的原因。现在关键帧只由 au_has_idr（NAL type 5）决定。 */
         if (marker) au_on_slice_done(s, 1);
-        return;
+        return added;
     }
 
     if (nal_type == 28) { /* FU-A */
         unsigned char fu_ind, fu_hdr;
         int start, end, typ;
-        if (n < 3) return;
+        int added = 0;
+        int late_rtx_cont = 0;
+        if (n < 3) return 0;
         fu_ind = p[0];
         fu_hdr = p[1];
         start = (fu_hdr & 0x80) != 0;
@@ -2012,21 +2143,11 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
         if (start) {
             unsigned char nh = (unsigned char)((fu_ind & 0xE0) | typ);
             static const unsigned char sc[4] = {0, 0, 0, 1};
-            /* ★ R4 修正（REVIEW-report R4）：hold 窗口里来了**下一个 AU** 的
-             * start 时，必须先把挂起的 IDR 放行，再让新 AU 从干净的 start 起。
-             *
-             * 旧行为：hold 只把 au_hold_state 置 1 就 return，而此时的
-             * in_fu 已经在 end 分支被清成 0（`if (end) { in_fu = 0; flush_frame(); }`），
-             * 所以下面第一个分支（in_fu）永远拦不住它，必然落到
-             * `else if (au_broken)` → rtp_reset_au() → au_hold_state=0，
-             * **挂起的 IDR 连同它的 frame 缓冲一起被丢掉**，NACK 重传回来的
-             * 包也无处可放。60fps 时间隔 16.7ms < IDR_HOLD_MS(30ms)，
-             * hold 必然失效 —— 机制等于从未生效，还会误导后续调参。
-             *
-             * 现在：先置 state=2（flush_frame 不会重复挂起）并把 deadline 清零，
-             * 然后直接 flush_frame —— 洞补上了就推、没补上就走「坏 IDR」丢弃
-             * 路径并补 PLI，两种情况都比「默默消失」正确。 */
-            if (g_rtp.in_fu) {
+            if (g_rtp.pkt_is_rtx) {
+                /* 保护晚到重传的 FU-A start：正在拼另一片时不能截断当前 FU-A，
+                 * 否则仅保留当前 AU 继续把重传片拼入（不能 flush/reset）。 */
+                if (g_rtp.in_fu) return 0;
+            } else if (g_rtp.in_fu) {
                 /* 上一 AU 没等到 end 就来了新 start：整帧作废。
                  * 旧代码只是 cm_buf_reset 了事，既不计账也不补 PLI，
                  * 于是丢帧完全隐形。 */
@@ -2035,18 +2156,11 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
                 kf_request(s, "truncated AU");
                 rtp_reset_au();
             } else if (g_rtp.au_broken) {
-                /* 之前的孤儿分片留下的破坏标记；新 AU 从干净的 start 起 */
-                rtp_reset_au();
+                /* 遇 au_broken 且已有数据时应走 flush_frame（计账/丢弃或已补齐推帧），
+                 * 只有空缓冲区（孤儿标记）才静默 rtp_reset_au()。 */
+                if (g_rtp.have_data) flush_frame(s);
+                else rtp_reset_au();
             }
-            /* ★ 多 slice 修复：FU-A 承载的同样可能是「多 slice 帧里的一个
-             * slice」，而且大切片（终末地有 3385B 的）必然走 FU-A。这一路
-             * 以前完全没登记过 slice，于是 au_slices 恒为 0、多 slice 帧
-             * 永远判不出来，新判据在这里等于失效。
-             *
-             * 切片头在整个 NAL 的最前面，start 包的正文就是它的开头，所以
-             * 用「nh + 前几十字节」拼一个临时 NAL 就能解出 first_mb ——
-             * 不需要等整片拼完。拼不出来（包太短）就让 slice_parse 返回
-             * 失败，note_slice 会把整帧退回旧行为。 */
             if (typ == 1 || typ == 5) {
                 unsigned char hdr[2 + 32];
                 int hn = 0, k;
@@ -2055,54 +2169,60 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
                 {
                     int fm = 0, st = 0, fnum = -1;
                     int ok = (slice_parse(hdr, hn, &fm, &st, g_rtp.log2_fn, &fnum) == 0);
-                    if (ok && fm == 0 && fnum >= 0) note_frame_num(s, typ == 5, fnum);
-                    if (note_slice(ok, fm)) {
+                    if (note_slice_pkt(ok, fm)) {
                         /* 新图像的第一个 slice：先把上一帧交出去，再让这个
                          * 切片从干净状态开始。 */
                         au_flush_boundary(s);
+                        if (g_rtp.au_hold_state == 1) {
+                            if (typ == 5) {
+                                g_rtp.au_hold_state = 2;
+                                g_rtp.au_hold_until_ms = 0;
+                                rtp_reset_au();
+                            } else {
+                                g_rtp.au_hold_drop++;
+                                return 0;
+                            }
+                        }
                         note_slice(ok, fm);
                     }
+                    if (ok && fm == 0 && fnum >= 0) g_rtp.au_frame_num = fnum;
                 }
             }
-            /* typ 既不是 1 也不是 5（比如 FU-A 承载 SEI 或参数集）：
-             * 这里绝不能去解 slice 头 —— slice_parse 必然失败，note_slice
-             * 会把 au_slice_unknown 置 1，让后面每一帧都退回旧行为，
-             * 修复等于被一次 SEI 分片永久关掉。 */
-            g_rtp.au_start_ms = cm_now_ms();
-            g_rtp.seg_ordered = 1;
+            if (!g_rtp.au_start_ms) g_rtp.au_start_ms = cm_now_ms();
             {
                 uint32_t off = (uint32_t)g_rtp.frame.len;
-                cm_buf_put(&g_rtp.frame, sc, 4);
-                cm_buf_put(&g_rtp.frame, &nh, 1);
-                g_rtp.in_fu = 1;
-                g_rtp.have_data = 1;
-                g_rtp.au_has_slice = 1;   /* FU-A 承载的一定是切片 */
-                if (typ == 5) {
-                    g_rtp.au_has_idr = 1;
-                    /* ★ 关键一步：IDR 的 start 到了，说明「刚才登记的缺口」
-                     * 很可能就是这个 IDR 的头几个分片。把它们升到最高优先级，
-                     * 并放宽重发轮数 —— 一个 IDR 丢一片要赔 39 个 P 帧。 */
-                    gap_upgrade_since(g_rtp.au_start_ms);
+                if (cm_buf_put(&g_rtp.frame, sc, 4) == 0 &&
+                    cm_buf_put(&g_rtp.frame, &nh, 1) == 0) {
+                    g_rtp.in_fu = 1;
+                    g_rtp.have_data = 1;
+                    g_rtp.au_has_slice = 1;   /* FU-A 承载的一定是切片 */
+                    if (typ == 5) {
+                        g_rtp.au_has_idr = 1;
+                        gap_upgrade_since(g_rtp.au_start_ms);
+                    }
+                    au_seg_add(seq, off, 0); /* len 稍后补：本包正文还没 append */
                 }
-                au_seg_add(seq, off, 0); /* len 稍后补：本包正文还没 append */
             }
             /* 关键帧计数只在 flush_frame 里做，避免 start + flush 双计 */
         }
         if (!g_rtp.in_fu) {
-            /* 丢了 start：后续分片无法归属，全部丢弃。整条 AU 作废，
-             * 必须补 PLI —— 否则这一段码流永远缺一帧且无人知晓。
-             *
-             * 注意这里**还要登记缺口**：丢的 start 那一片是可以点名要回来的，
-             * 如果网关重传了它，这个 AU 就能救回来（而不是整帧报废）。 */
-            if (!g_rtp.au_broken) {
-                g_rtp.au_broken = 1;
-                g_rtp.au_broken_fixable = 1;
-                s->stats.vid_au_drop++;
-                gap_add(seq, NACK_PRIO_P);
-                au_mark_missing(seq);
-                kf_request(s, "FU-A start lost");
+            if (!start && g_rtp.pkt_is_rtx && g_rtp.have_data) {
+                /* Bug A 保护：FU-A 中间片晚于 end=1 到达但属于当前 AU 的重传片，
+                 * 允许直接按 seq 记段拼入 frame，flush 时会按 seq 重排恢复。 */
+                late_rtx_cont = 1;
+            } else {
+                /* 丢了 start：后续非重传分片无法归属，全部丢弃。
+                 * 因为本片已经被丢弃，必须清 au_broken_fixable=0 防止后续误判已修好。 */
+                if (!g_rtp.au_broken) {
+                    g_rtp.au_broken = 1;
+                    s->stats.vid_au_drop++;
+                    gap_add(seq, NACK_PRIO_P);
+                    au_mark_missing(seq);
+                    kf_request(s, "FU-A start lost");
+                }
+                g_rtp.au_broken_fixable = 0;
+                return 0;
             }
-            return;
         }
         if (n > 2) {
             uint32_t off = (uint32_t)g_rtp.frame.len;
@@ -2115,23 +2235,21 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
                 } else {
                     au_seg_add(seq, off, (uint32_t)(n - 2));
                 }
+                added = 1;
             }
         }
-        if (end) {
+        if (end && !late_rtx_cont) {
             g_rtp.in_fu = 0;
             /* ★ 多 slice 修复：FU-A 承载的也可能是多 slice 帧里的一个 slice，
-             * marker 同样不必等于帧边界。交给 au_on_slice_done 统一判。
-             * ★ 注意不能用 `else flush_frame(s)`：FU-A 的 end 只说明「一个切片
-             * 拼完了」，多个大切片组成的帧如果在每个 end 都 flush，就会吐出
-             * 一串残缺 AU —— 和 marker 那条路径一样的病。 */
+             * marker 同样不必等于帧边界。交给 au_on_slice_done 统一判。 */
             au_on_slice_done(s, marker);
         }
-        return;
+        return added;
     }
 
     if (nal_type == 25 || nal_type == 26 || nal_type == 27) {
         /* STAP-B / MTAP / FU-B 在 packetization-mode=1 的网关里不会出现 */
-        return;
+        return 0;
     }
 
     if (nal_type == 7) {
@@ -2146,45 +2264,44 @@ static void handle_h264(cm_sess *s, const unsigned char *p, int n, int marker, u
     if (nal_type == 1 || nal_type == 5) {
         int fm = 0, st = 0, fnum = -1;
         int ok = (slice_parse(p, n, &fm, &st, g_rtp.log2_fn, &fnum) == 0);
-        if (ok && fm == 0 && fnum >= 0) note_frame_num(s, nal_type == 5, fnum);
-        if (note_slice(ok, fm)) {
+        if (note_slice_pkt(ok, fm)) {
             au_flush_boundary(s);
+            if (g_rtp.au_hold_state == 1) {
+                if (nal_type == 5) {
+                    g_rtp.au_hold_state = 2;
+                    g_rtp.au_hold_until_ms = 0;
+                    rtp_reset_au();
+                } else {
+                    g_rtp.au_hold_drop++;
+                    return 0;
+                }
+            }
             note_slice(ok, fm);   /* 复位后重新登记这个 slice */
         }
+        if (ok && fm == 0 && fnum >= 0) g_rtp.au_frame_num = fnum;
         g_rtp.au_has_slice = 1;
     }
     if (nal_type == 5) g_rtp.au_has_idr = 1;
 
     /* 单 NAL（含 SPS=7 / PPS=8 / 普通切片 1、5） */
     {
+        int added = 0;
         uint32_t off = (uint32_t)g_rtp.frame.len;
-        /* ★ 曾经在这里「丢弃 AU 中途重复出现的参数集」，已撤回 —— 理由：
-         *
-         * 1. 网关确实会在一个 AU 中间每 2~3 个 slice 重发一组 SPS/PPS
-         *    （文件开头「切片区」注释里的 nal7/nal10/nal13）。但整份
-         *    au_fail.h264（含这些重复参数集）用 ffmpeg 解码是**零错误**的，
-         *    说明它们对解码器完全合法 —— VPU 复位的原因是 AU 被切碎，
-         *    不是参数集重复。为了一个不存在的问题去改写码流是纯风险。
-         * 2. 真要丢弃就必须判断「这组参数集是帧中重复还是新帧开头」，
-         *    而这两者在字节层面无法区分：单 slice 流里 marker 之后紧跟的
-         *    就是下一帧的 SPS，此时 au_slices 还是上一帧的计数，一旦误判
-         *    就会把新 IDR 自己的 SPS/PPS 丢掉 —— 那才是真的把画面解坏。
-         *
-         * 所以保持原样：参数集照常入帧（同时进缓存），au_has_sps/pps 只在
-         * 「确实写进了 frame」时才置位，这样 flush_frame 的补插判据依然准确。 */
         if (annexb_put(&g_rtp.frame, p, n) == 0) {
             au_seg_add(seq, off, 4u + (uint32_t)n);
             if (nal_type == 7) g_rtp.au_has_sps = 1;
             else if (nal_type == 8) g_rtp.au_has_pps = 1;
+            added = 1;
+            g_rtp.have_data = 1;
         }
+        if (nal_type == 5 || nal_type == 7 || nal_type == 8) {
+            if (!g_rtp.au_start_ms) g_rtp.au_start_ms = cm_now_ms();
+            gap_upgrade_since(g_rtp.au_start_ms);
+        }
+        /* marker 未必等于帧边界（网关按切片组打 marker），交给 au_on_slice_done 判。 */
+        if (marker) au_on_slice_done(s, 1);
+        return added;
     }
-    if (nal_type == 5 || nal_type == 7 || nal_type == 8) {
-        if (!g_rtp.au_start_ms) g_rtp.au_start_ms = cm_now_ms();
-        gap_upgrade_since(g_rtp.au_start_ms);
-    }
-    g_rtp.have_data = 1;
-    /* marker 未必等于帧边界（网关按切片组打 marker），交给 au_on_slice_done 判。 */
-    if (marker) au_on_slice_done(s, 1);
 }
 
 /* ---------------- 对外入口 ---------------- */
@@ -2236,6 +2353,7 @@ void cm_rtp_after_rebuild(cm_sess *s) {
     }
     g_rtp.sess_id = s->id;
     rtp_reset_au();
+    jb_reset();
     g_rtp.gap_n = 0;
     g_rtp.seg_n = 0;
     g_rtp.drop_streak = 0;
@@ -2372,6 +2490,269 @@ static void rr_note_audio(cm_sess *s, uint16_t seq, uint32_t ts) {
                        &s->stats.aud_rr_expected_prior, &s->stats.aud_rr_received_prior);
 }
 
+/* ---------------- 视频 RTP 乱序重排缓冲 + 下游投递 ---------------- */
+
+static void jb_reset(void) {
+    int i;
+    for (i = 0; i < JB_CAP; i++) g_rtp.jb[i].used = 0;
+    g_rtp.jb_count = 0;
+    g_rtp.jb_have_next = 0;
+    g_rtp.jb_next_seq = 0;
+    g_rtp.jb_stall_since_ms = 0;
+    g_rtp.jb_nack_queued = 0;
+    g_rtp.jb_reordered = 0;
+}
+
+static void jb_refresh_stall(void) {
+    int i;
+    uint64_t min_arr = 0;
+    if (g_rtp.jb_count <= 0) {
+        g_rtp.jb_count = 0;
+        g_rtp.jb_stall_since_ms = 0;
+        g_rtp.jb_nack_queued = 0;
+        return;
+    }
+    for (i = 0; i < JB_CAP; i++) {
+        if (!g_rtp.jb[i].used) continue;
+        if (!min_arr || g_rtp.jb[i].arr_ms < min_arr) min_arr = g_rtp.jb[i].arr_ms;
+    }
+    g_rtp.jb_stall_since_ms = min_arr;
+    g_rtp.jb_nack_queued = 0;
+}
+
+/* 连续投递从 jb_next_seq 开始已到齐的缓冲包。count_reordered=1 表示这次排空由
+ * 缺失包按时到达触发（无损救回乱序包），计入 vid_jb_reordered。 */
+static void jb_drain(cm_sess *s, int count_reordered) {
+    while (g_rtp.jb_count > 0) {
+        int i, found = -1;
+        for (i = 0; i < JB_CAP; i++) {
+            if (g_rtp.jb[i].used && g_rtp.jb[i].seq == g_rtp.jb_next_seq) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) break;
+        g_rtp.jb[found].used = 0;
+        g_rtp.jb_count--;
+        g_rtp.jb_next_seq = (uint16_t)(g_rtp.jb_next_seq + 1);
+        if (count_reordered) {
+            g_rtp.jb_reordered++;
+            s->stats.vid_jb_reordered++;
+        }
+        rtp_deliver_video(s, g_rtp.jb[found].data, g_rtp.jb[found].len,
+                          g_rtp.jb[found].marker, g_rtp.jb[found].seq,
+                          g_rtp.jb[found].ts);
+    }
+    jb_refresh_stall();
+}
+
+static int jb_find_min_seq(uint16_t *out_seq, int16_t *out_d, uint64_t *out_arr) {
+    int i, have = 0;
+    int16_t min_d = 0;
+    uint16_t min_seq = 0;
+    uint64_t min_arr = 0;
+    for (i = 0; i < JB_CAP; i++) {
+        int16_t d;
+        if (!g_rtp.jb[i].used) continue;
+        d = (int16_t)(g_rtp.jb[i].seq - g_rtp.jb_next_seq);
+        if (!have || d < min_d) {
+            have = 1;
+            min_d = d;
+            min_seq = g_rtp.jb[i].seq;
+        }
+        if (!min_arr || g_rtp.jb[i].arr_ms < min_arr) min_arr = g_rtp.jb[i].arr_ms;
+    }
+    if (!have) return 0;
+    if (out_seq) *out_seq = min_seq;
+    if (out_d) *out_d = min_d;
+    if (out_arr) *out_arr = min_arr;
+    return 1;
+}
+
+/* 清空缓冲中所有包（按 seq 升序投递），用于大跳跃或槽满保护。 */
+static void jb_flush_all(cm_sess *s) {
+    while (g_rtp.jb_count > 0) {
+        uint16_t min_seq = 0;
+        if (!jb_find_min_seq(&min_seq, NULL, NULL)) {
+            g_rtp.jb_count = 0;
+            break;
+        }
+        g_rtp.jb_next_seq = min_seq;
+        jb_drain(s, 0);
+    }
+    g_rtp.jb_stall_since_ms = 0;
+    g_rtp.jb_nack_queued = 0;
+}
+
+static void jb_check_timeout(cm_sess *s, uint64_t now) {
+    if (!s || !g_rtp.jb_have_next) return;
+    while (g_rtp.jb_count > 0) {
+        uint16_t min_seq = 0;
+        int16_t min_d = 0;
+        uint64_t min_arr = 0;
+        if (!jb_find_min_seq(&min_seq, &min_d, &min_arr)) {
+            g_rtp.jb_count = 0;
+            g_rtp.jb_stall_since_ms = 0;
+            g_rtp.jb_nack_queued = 0;
+            break;
+        }
+        if (min_d <= 0) {
+            g_rtp.jb_next_seq = min_seq;
+            jb_drain(s, 0);
+            continue;
+        }
+        if (!g_rtp.jb_stall_since_ms) g_rtp.jb_stall_since_ms = min_arr;
+        if ((int64_t)(now - g_rtp.jb_stall_since_ms) >= (int64_t)JB_WAIT_MS) {
+            /* 等待超过 JB_WAIT_MS(45ms)：判为真丢包，跳到 min_seq 按序投递，
+             * 由 rtp_deliver_video 正式登记缺口、标残 AU 并补 PLI/NACK。 */
+            g_rtp.jb_next_seq = min_seq;
+            jb_drain(s, 0);
+            continue;
+        }
+        if (!g_rtp.jb_nack_queued &&
+            (int64_t)(now - g_rtp.jb_stall_since_ms) >= (int64_t)JB_NACK_MS) {
+            /* 等待超过 JB_NACK_MS(15ms)：提前登记 NACK，但不标 au_broken/vid_lost */
+            int k;
+            unsigned char prio = (g_rtp.au_has_idr ? NACK_PRIO_IDR : NACK_PRIO_P);
+            for (k = 0; k < (int)min_d && k < 64; k++) {
+                gap_add((uint16_t)(g_rtp.jb_next_seq + (uint16_t)k), prio);
+            }
+            g_rtp.jb_nack_queued = 1;
+        }
+        break;
+    }
+}
+
+/* 将已按序（或重传/超时放行）的视频 RTP 包送入 H.264 拆包器。调用方须持有 g_rtp_mu。 */
+static void rtp_deliver_video(cm_sess *s, const unsigned char *payload, int plen,
+                              int marker, uint16_t seq, uint32_t ts) {
+    int in_gap_table = 0, in_miss_list = 0;
+    g_rtp.pkt_is_rtx = 0;
+
+    if (!g_rtp.have_seq) {
+        g_rtp.have_seq = 1;
+        g_rtp.last_seq = seq;
+    } else {
+        uint16_t diff = (uint16_t)(seq - g_rtp.last_seq);
+        if (diff == 0) {
+            /* 重复包：直接丢，绝不能 append（会把分片内容拼两遍） */
+            s->stats.vid_dup++;
+            return;
+        }
+        if (diff == 1) {
+            g_rtp.last_seq = seq;
+        } else if (diff < 0x8000u) {
+            /* 正向缺口 diff-1 个包丢了。 */
+            uint16_t prev = g_rtp.last_seq;
+            int k;
+            unsigned char prio = (g_rtp.au_has_idr ? NACK_PRIO_IDR : NACK_PRIO_P);
+            s->stats.vid_lost += (uint64_t)(diff - 1);
+            g_rtp.last_seq = seq;
+            for (k = 1; k < (int)diff && k <= 64; k++) {
+                uint16_t miss = (uint16_t)(prev + k);
+                gap_add(miss, prio);
+                au_mark_missing(miss);
+            }
+            if ((int)diff > 64) {
+                g_rtp.au_broken = 1;
+                g_rtp.au_broken_fixable = 0;
+            }
+            if (!g_rtp.au_broken) {
+                g_rtp.au_broken = 1;
+                g_rtp.au_broken_fixable = 1;
+                if (s->stats.vid_lost <= LOSS_LOG_MAX) {
+                    CM_LOGW("#%d rtp gap: lost %d pkt(s) (seq %u->%u), NACK queued",
+                            s->id, (int)(diff - 1), (unsigned)prev, (unsigned)seq);
+                } else if (s->stats.vid_lost % 100 == 0) {
+                    CM_LOGW("#%d rtp gap total lost=%llu au_drop=%llu nack=%llu",
+                            s->id, (unsigned long long)s->stats.vid_lost,
+                            (unsigned long long)s->stats.vid_au_drop,
+                            (unsigned long long)s->stats.vid_nack_req);
+                }
+                kf_request(s, "rtp gap");
+            }
+        } else {
+            /* 落后超过半个序号空间 = 旧包（重传或超时后迟到）。 */
+            if (gap_contains(seq)) in_gap_table = 1;
+            else if (au_miss_contains(seq)) in_miss_list = 1;
+            if (in_gap_table || in_miss_list) {
+                int for_cur_au = au_miss_contains(seq);
+                if (!for_cur_au) {
+                    if (!g_rtp.au_have_range ||
+                        (int16_t)(seq - g_rtp.au_first_seq) < 0 ||
+                        (int16_t)(seq - g_rtp.au_last_seq) > 0) {
+                        s->stats.vid_stale_rtx++;
+                        if (s->stats.vid_stale_rtx <= LOSS_LOG_MAX) {
+                            CM_LOGD("#%d stale retransmit seq=%u outside AU [%u,%u], dropped",
+                                    s->id, (unsigned)seq,
+                                    (unsigned)g_rtp.au_first_seq,
+                                    (unsigned)g_rtp.au_last_seq);
+                        }
+                        return;
+                    }
+                }
+                g_rtp.pkt_is_rtx = 1;   /* hold 期间唯一允许入帧的来源 */
+            } else {
+                s->stats.vid_reorder++;
+                g_rtp.au_broken = 1;
+                if (s->stats.vid_reorder <= LOSS_LOG_MAX) {
+                    CM_LOGW("#%d rtp reorder: seq %u behind last %u, drop AU",
+                            s->id, (unsigned)seq, (unsigned)g_rtp.last_seq);
+                }
+                return;
+            }
+        }
+    }
+
+    g_rtp.last_ts = ts;
+    if (g_rtp.frame.len > FRAME_CAP) {
+        s->stats.vid_au_drop++;
+        g_rtp.drop_streak++;
+        if (!g_rtp.au_broken) {
+            g_rtp.au_broken = 1;
+            kf_request(s, "AU over frame cap");
+        }
+        rtp_reset_au();
+    }
+
+    {
+        int appended = handle_h264(s, payload, plen, marker, seq);
+        if (g_rtp.pkt_is_rtx && appended) {
+            /* 只有实际把 payload 拼进 AU 之后才摘除缺口，避免 Bug A 假修复 */
+            if (in_gap_table) gap_satisfied(seq);
+            else au_miss_take(seq);
+            s->stats.vid_nack_recovered++;
+            if (in_miss_list) {
+                s->stats.vid_gap_late++;
+                if (s->stats.vid_gap_late <= LOSS_LOG_MAX ||
+                    (s->stats.vid_gap_late % 50u) == 0) {
+                    CM_LOGI("#%d late retransmit seq=%u accepted (%llu/%llu, missing left=%d)",
+                            s->id, (unsigned)seq,
+                            (unsigned long long)s->stats.vid_gap_late,
+                            (unsigned long long)s->stats.vid_nack_recovered,
+                            g_rtp.au_missing);
+                }
+            }
+            if (s->stats.vid_nack_recovered <= LOSS_LOG_MAX ||
+                (s->stats.vid_nack_recovered % 100u) == 0) {
+                CM_LOGI("#%d retransmit recovered seq=%u (%llu/%llu)",
+                        s->id, (unsigned)seq,
+                        (unsigned long long)s->stats.vid_nack_recovered,
+                        (unsigned long long)s->stats.vid_nack_req);
+            }
+            if (g_rtp.au_hold_state == 1 && g_rtp.au_broken &&
+                g_rtp.au_broken_fixable && g_rtp.au_missing == 0) {
+                g_rtp.au_hold_state = 2;
+                g_rtp.au_hold_until_ms = 0;
+                flush_frame(s);
+            } else if (g_rtp.au_slice_unknown && marker) {
+                flush_frame(s);
+            }
+        }
+    }
+    g_rtp.pkt_is_rtx = 0;
+}
+
 void cm_rtp_on_packet(cm_sess *s, unsigned char *pkt, int len, const char *from_ip,
                       int from_port) {
     int hlen, pt, marker;
@@ -2403,12 +2784,12 @@ void cm_rtp_on_packet(cm_sess *s, unsigned char *pkt, int len, const char *from_
 
     if (pt == s->cfg.video_pt) {
         uint16_t seq;
+        uint32_t ts;
+        uint64_t now;
         if (s->cfg.video_ssrc && ssrc != s->cfg.video_ssrc) return;
-        /* 记下实际在收的视频 SSRC：SDP 没协商出 video_ssrc 时，RR 的
-         * report block 要拿它填 SSRC_n（填 0 会被网关丢弃整条 RR）。 */
         s->stats.vid_ssrc_seen = ssrc;
         pthread_mutex_lock(&g_rtp_mu);
-        g_rtp.pkt_is_rtx = 0;   /* 每个包重置：只有 NACK 补回来的那条路径会置 1 */
+        g_rtp.pkt_is_rtx = 0;
         if (!g_rtp_init) {
             cm_buf_init(&g_rtp.frame);
             cm_buf_init(&g_rtp.sps);
@@ -2416,9 +2797,6 @@ void cm_rtp_on_packet(cm_sess *s, unsigned char *pkt, int len, const char *from_
             cm_buf_init(&g_rtp.au_out);
             g_rtp_init = 1;
         }
-        /* 换会话（换局/重连）：g_rtp 是进程级单例，上一局的 seq 基准、残缺 AU、
-         * 旧 SPS/PPS 必须清掉，否则新一局第一帧会被误判成「乱序」而整帧丢弃，
-         * 或者被旧 SPS 带偏 —— 这是「新开一局一上来就绿屏/花屏」的可疑成因。 */
         if (g_rtp.sess_id != s->id) {
             g_rtp.sess_id = s->id;
             rtp_reset_all();
@@ -2426,176 +2804,88 @@ void cm_rtp_on_packet(cm_sess *s, unsigned char *pkt, int len, const char *from_
         }
 
         seq = (uint16_t)((pkt[2] << 8) | pkt[3]);
-        /* RR 统计埋点：放在 seq 判定**之前**，因为 received 要含重复包与
-         * 乱序包（见 rr_note_video 的注释）。它不改变任何后续判定。 */
-        rr_note_video(s, seq, cm_rd32(pkt + 4));
-        /* ---- RTP 序号连续性校验（bug 3 的根治点）----
-         *
-         * 旧代码完全没读 seq。丢一个 FU-A 中间片，后面的片照样 append 进同一个
-         * AU，end 时把**缺片的访问单元**推给解码器；mppvideodec 的 ignore-error
-         * 出厂是 true，解坏了不报错、拿旧参考帧补齐错误宏块直接上屏，而且污染
-         * 参考帧 —— 用户看到的就是持续存在的「上一帧马赛克残留」。
-         *
-         * 现在：任何缺口/乱序/重复都把当前 AU 标记损坏，flush 时整帧丢弃，
-         * 并在缺口出现的那一刻补一发 PLI。残缺 AU 永不进解码器。 */
-        if (!g_rtp.have_seq) {
-            g_rtp.have_seq = 1;
-            g_rtp.last_seq = seq;
+        ts = cm_rd32(pkt + 4);
+        rr_note_video(s, seq, ts);
+        now = cm_now_ms();
+
+        if (!g_rtp.jb_have_next) {
+            g_rtp.jb_have_next = 1;
+            g_rtp.jb_next_seq = (uint16_t)(seq + 1);
+            g_rtp.jb_stall_since_ms = 0;
+            g_rtp.jb_nack_queued = 0;
+            rtp_deliver_video(s, payload, plen, marker, seq, ts);
         } else {
-            uint16_t diff = (uint16_t)(seq - g_rtp.last_seq);
-            if (diff == 0) {
-                /* 重复包：直接丢，绝不能 append（会把分片内容拼两遍） */
-                s->stats.vid_dup++;
-                pthread_mutex_unlock(&g_rtp_mu);
-                return;
-            }
-            if (diff == 1) {
-                g_rtp.last_seq = seq;
-            } else if (diff < 0x8000u) {
-                /* 正向缺口 diff-1 个包丢了。注意 seq 是 16 位，diff 已经
-                 * 处理了回绕，所以这里不能用 seq > last_seq 比较。 */
-                uint16_t prev = g_rtp.last_seq;
-                s->stats.vid_lost += (uint64_t)(diff - 1);
-                g_rtp.last_seq = seq;
-                /* ★ 登记缺口：这些 seq 就是我们希望网关重传的包。
-                 * 真机 2026-11-13：401 个残缺 AU 赔掉 15511 个正常 P 帧，
-                 * 原因就是「缺的那几个包永远回不来」。有了这张表，
-                 * cm_nack_tick 才能点名要。逐个登记（缺口可能连着几十个）。 */
-                {
-                    int k;
-                    unsigned char prio = (g_rtp.au_has_idr ? NACK_PRIO_IDR : NACK_PRIO_P);
-                    for (k = 1; k < (int)diff && k <= 64; k++) {
-                        uint16_t miss = (uint16_t)(prev + k);
-                        gap_add(miss, prio);
-                        au_mark_missing(miss);
-                    }
-                    if ((int)diff > 64) {
-                        /* 超过 64 个连续丢包：这不是「零星丢包」，是整段断了
-                         * （网关停推/换 SSRC/网络黑洞）。逐个登记没意义，
-                         * 直接当结构性损坏，等 IDR。 */
-                        g_rtp.au_broken = 1;
-                        g_rtp.au_broken_fixable = 0;
+            int16_t d = (int16_t)(seq - g_rtp.jb_next_seq);
+            if (d == 0) {
+                /* 按序到达：零拷贝直通，同时摘除可能因 >15ms 提前登记的 NACK */
+                if (g_rtp.gap_n > 0) gap_satisfied(seq);
+                g_rtp.jb_next_seq = (uint16_t)(seq + 1);
+                g_rtp.jb_stall_since_ms = 0;
+                g_rtp.jb_nack_queued = 0;
+                rtp_deliver_video(s, payload, plen, marker, seq, ts);
+                jb_drain(s, 1);
+                jb_check_timeout(s, now);
+            } else if (d > 0 && d < JB_CAP) {
+                int i, free_idx = -1, dup = 0;
+                for (i = 0; i < JB_CAP; i++) {
+                    if (g_rtp.jb[i].used) {
+                        if (g_rtp.jb[i].seq == seq) { dup = 1; break; }
+                    } else if (free_idx < 0) {
+                        free_idx = i;
                     }
                 }
-                if (!g_rtp.au_broken) {
-                    g_rtp.au_broken = 1;
-                    g_rtp.au_broken_fixable = 1;
-                    if (s->stats.vid_lost <= LOSS_LOG_MAX) {
-                        CM_LOGW("#%d rtp gap: lost %d pkt(s) (seq %u->%u), NACK queued",
-                                s->id, (int)(diff - 1), (unsigned)prev, (unsigned)seq);
-                    } else if (s->stats.vid_lost % 100 == 0) {
-                        CM_LOGW("#%d rtp gap total lost=%llu au_drop=%llu nack=%llu",
-                                s->id, (unsigned long long)s->stats.vid_lost,
-                                (unsigned long long)s->stats.vid_au_drop,
-                                (unsigned long long)s->stats.vid_nack_req);
-                    }
-                    kf_request(s, "rtp gap");
-                }
-            } else {
-                /* 落后超过半个序号空间 = 旧包。两种情况要分开：
-                 *
-                 *   (a) 它在我们等重传的缺口表里 → 是 NACK 换回来的重传包，
-                 *       必须收下（否则重传白做）。按 seq 定位放进去，
-                 *       但不推进 last_seq（它本来就比 last_seq 旧）。
-                 *   (b) 不在表里 → 真乱序（网络乱序，或网关重发旧包），
-                 *       按到达顺序 append 会把分片插到错误位置，整帧必须丢。
-                 *       也不要因此把 last_seq 往回拨 —— 那会让后面的正常包
-                 *       全被当成「正向缺口」，形成雪崩。 */
-                /* ★ 2026-11-18：缺口表里的条目可能已经因为 TTL 过期 / 轮数
-                 * 用完被 gap_forget 摘掉了，但这个包其实还是我们缺的那一片
-                 * （它还在 au_miss[] 里）。这种「迟到的重传」必须照样收下 ——
-                 * 否则我们会把本来能救回来的帧判残丢掉，白白损失一帧。
-                 * au_miss_take 只是从缺失表摘，不改 gaps[]（那里已经没有了）。 */
-                {
-                /* 先判断归属，再决定要不要真的从缺口表 / 缺失表里摘 ——
-                 * 顺序反了的话，一个不属于当前 AU 的迟到包会先把 au_missing
-                 * 减掉、再被范围校验拒掉，等于凭空「补上一片」。 */
-                int in_gap_table = 0, in_miss_list = 0;
-                if (gap_contains(seq)) in_gap_table = 1;
-                else if (au_miss_contains(seq)) in_miss_list = 1;
-                if (in_gap_table || in_miss_list) {
-                    /* ★ R2 修正（REVIEW-report R2）：重传包必须判归属。
-                     * 缺口表按 TTL 存活，而 AU 边界会 reset —— 上一 AU 的
-                     * 重传包回来时，当前正在拼的可能是**另一个** AU，直接
-                     * append 会把别人的分片拼进来，污染整帧且不被发现
-                     * （成功分支原本不置 au_broken）。
-                     * 用 au_first_seq/au_last_seq 做范围校验：不属于当前 AU
-                     * 的重传包丢掉。注意：缺口/缺失表的摘除已经推迟到这次校验
-                     * 通过之后（gap_satisfied / au_miss_take），所以被拒的包
-                     * 不会凭空「补上一片」。 */
-                    if (g_rtp.au_have_range) {
-                        int16_t d0 = (int16_t)(seq - g_rtp.au_first_seq);
-                        int16_t d1 = (int16_t)(seq - g_rtp.au_last_seq);
-                        if (d0 < 0 || d1 > 0) {
-                            s->stats.vid_stale_rtx++;
-                            if (s->stats.vid_stale_rtx <= LOSS_LOG_MAX) {
-                                CM_LOGD("#%d stale retransmit seq=%u outside AU [%u,%u], dropped",
-                                        s->id, (unsigned)seq,
-                                        (unsigned)g_rtp.au_first_seq,
-                                        (unsigned)g_rtp.au_last_seq);
-                            }
-                            pthread_mutex_unlock(&g_rtp_mu);
-                            return;
-                        }
-                    }
-                    /* 归属校验已通过，现在才真正摘除。 */
-                    if (in_gap_table) gap_satisfied(seq);
-                    else au_miss_take(seq);
-                    g_rtp.pkt_is_rtx = 1;   /* hold 期间唯一允许入帧的来源 */
-                    s->stats.vid_nack_recovered++;
-                    if (in_miss_list) {
-                        /* 迟到的重传：缺口表里已经没有它（TTL 过期 / 轮数用完），
-                         * 但我们确实还缺这一片。收下之后这一帧就能完整推出，
-                         * 不至于白丢。打一行限速日志便于真机确认。 */
-                        s->stats.vid_gap_late++;
-                        if (s->stats.vid_gap_late <= LOSS_LOG_MAX ||
-                            (s->stats.vid_gap_late % 50u) == 0) {
-                            CM_LOGI("#%d late retransmit seq=%u accepted (%llu/%llu, missing left=%d)",
-                                    s->id, (unsigned)seq,
-                                    (unsigned long long)s->stats.vid_gap_late,
-                                    (unsigned long long)s->stats.vid_nack_recovered,
-                                    g_rtp.au_missing);
-                        }
-                    }
-                    /* L1：升到 LOGI 并限速。这是「NACK 到底有没有用」的直接
-                     * 证据（recovered/nack_req 的分子）。弱网下一旦生效会持续
-                     * 触发，所以只详细打前 LOSS_LOG_MAX 条，之后每 100 条汇总。 */
-                    if (s->stats.vid_nack_recovered <= LOSS_LOG_MAX ||
-                        (s->stats.vid_nack_recovered % 100u) == 0) {
-                        CM_LOGI("#%d retransmit recovered seq=%u (%llu/%llu)",
-                                s->id, (unsigned)seq,
-                                (unsigned long long)s->stats.vid_nack_recovered,
-                                (unsigned long long)s->stats.vid_nack_req);
-                    }
-                    /* 落到下面正常处理：append 并按 seq 记录分片偏移。
-                     * au_broken 保持原样，等 au_missing 归零时由 flush 清掉。 */
-                } else {
-                    s->stats.vid_reorder++;
-                    g_rtp.au_broken = 1;
-                    if (s->stats.vid_reorder <= LOSS_LOG_MAX) {
-                        CM_LOGW("#%d rtp reorder: seq %u behind last %u, drop AU",
-                                s->id, (unsigned)seq, (unsigned)g_rtp.last_seq);
-                    }
+                if (dup) {
+                    s->stats.vid_dup++;
                     pthread_mutex_unlock(&g_rtp_mu);
                     return;
                 }
+                if (plen > JB_PKT_MAX) {
+                    jb_flush_all(s);
+                    g_rtp.jb_next_seq = (uint16_t)(seq + 1);
+                    rtp_deliver_video(s, payload, plen, marker, seq, ts);
+                    pthread_mutex_unlock(&g_rtp_mu);
+                    return;
                 }
+                if (free_idx < 0) {
+                    /* 缓冲满时强制推进最早的一段以腾出槽位 */
+                    uint16_t min_seq = 0;
+                    if (jb_find_min_seq(&min_seq, NULL, NULL)) {
+                        g_rtp.jb_next_seq = min_seq;
+                        jb_drain(s, 0);
+                    }
+                    for (i = 0; i < JB_CAP; i++) {
+                        if (!g_rtp.jb[i].used) { free_idx = i; break; }
+                    }
+                }
+                if (free_idx >= 0) {
+                    g_rtp.jb[free_idx].used = 1;
+                    g_rtp.jb[free_idx].seq = seq;
+                    g_rtp.jb[free_idx].ts = ts;
+                    g_rtp.jb[free_idx].marker = marker;
+                    g_rtp.jb[free_idx].len = plen;
+                    g_rtp.jb[free_idx].arr_ms = now;
+                    if (plen > 0) memcpy(g_rtp.jb[free_idx].data, payload, (size_t)plen);
+                    g_rtp.jb_count++;
+                    if (!g_rtp.jb_stall_since_ms) {
+                        g_rtp.jb_stall_since_ms = now;
+                        g_rtp.jb_nack_queued = 0;
+                    }
+                    jb_check_timeout(s, now);
+                } else {
+                    jb_flush_all(s);
+                    g_rtp.jb_next_seq = (uint16_t)(seq + 1);
+                    rtp_deliver_video(s, payload, plen, marker, seq, ts);
+                }
+            } else if (d >= JB_CAP) {
+                /* 跳跃超过重排窗口：清空现有缓冲并直接按新基准推进 */
+                jb_flush_all(s);
+                g_rtp.jb_next_seq = (uint16_t)(seq + 1);
+                rtp_deliver_video(s, payload, plen, marker, seq, ts);
+            } else {
+                /* d < 0：落后于 jb_next_seq（重复包或 >45ms 后的重传/迟到包） */
+                rtp_deliver_video(s, payload, plen, marker, seq, ts);
             }
         }
-
-        g_rtp.last_ts = cm_rd32(pkt + 4);
-        if (g_rtp.frame.len > FRAME_CAP) {
-            /* 超长：整帧作废。旧代码只 reset 不记账，于是 SPS/PPS 丢在
-             * 这个 AU 里也无人知道，后续 IDR 缺参数集直接出绿块。 */
-            s->stats.vid_au_drop++;
-            g_rtp.drop_streak++;
-            if (!g_rtp.au_broken) {
-                g_rtp.au_broken = 1;
-                kf_request(s, "AU over frame cap");
-            }
-            rtp_reset_au();
-        }
-        handle_h264(s, payload, plen, marker, seq);
         pthread_mutex_unlock(&g_rtp_mu);
         return;
     }
